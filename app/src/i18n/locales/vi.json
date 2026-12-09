@@ -1635,6 +1635,7 @@
     "password": "Không thể xác minh mật khẩu.",
     "verify_bundle": "Kiểm tra cụm mật khẩu và bản sao gói khôi phục của bạn.",
     "replace_keys": "Gói này thiếu một số khóa. Việc thay thế kho có thể khiến các tệp dùng những khóa đó không đọc được. Tiếp tục?",
-    "file_limit": "Tệp vượt quá giới hạn kích thước của Telegram. Hãy chia nhỏ trước khi tải lên."
+    "file_limit": "Tệp vượt quá giới hạn kích thước của Telegram. Hãy chia nhỏ trước khi tải lên.",
+    "encrypted_file_limit": "Chưa thể chia nhỏ tệp đã mã hóa lớn hơn 2 GB. Hãy tải tệp lên lại và chọn “Lưu” thay vì “Lưu và bảo vệ”. Nếu không thấy lựa chọn này, hãy đổi “Chế độ tải lên mặc định” trong Tùy chọn > Mã hóa."
   }
 }

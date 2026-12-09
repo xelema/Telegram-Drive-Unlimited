@@ -1635,6 +1635,7 @@
     "password": "Parola doğrulanamadı.",
     "verify_bundle": "Parola ifadesini ve paketin elinizdeki kopyasını kontrol edin.",
     "replace_keys": "Pakette bazı anahtarlar eksik. Kasayı değiştirirseniz bu anahtarları kullanan dosyalar okunamayabilir. Devam edilsin mi?",
-    "file_limit": "Dosya Telegram boyut sınırını aşıyor. Yüklemeden önce bölün."
+    "file_limit": "Dosya Telegram boyut sınırını aşıyor. Yüklemeden önce bölün.",
+    "encrypted_file_limit": "2 GB üzerindeki şifreli dosyalar henüz bölünemiyor. Dosyayı yeniden yükleyin ve “Sakla ve koru” yerine “Sakla” seçeneğini seçin. Bu seçenek görünmüyorsa Tercihler > Şifreleme bölümünde “Varsayılan yükleme modu” ayarını değiştirin."
   }
 }

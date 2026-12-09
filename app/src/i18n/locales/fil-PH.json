@@ -1635,6 +1635,7 @@
     "password": "Hindi maberipika ang password.",
     "verify_bundle": "Suriin ang passphrase at ang kopya mo ng bundle.",
     "replace_keys": "May mga susi na wala sa bundle na ito. Kapag pinalitan ang vault, maaaring hindi na mabasa ang mga file na gumagamit ng mga susing iyon. Magpatuloy?",
-    "file_limit": "Lampas ang file sa limitasyon ng laki ng Telegram. Hatiin ito bago i-upload."
+    "file_limit": "Lampas ang file sa limitasyon ng laki ng Telegram. Hatiin ito bago i-upload.",
+    "encrypted_file_limit": "Hindi pa mahahati ang mga naka-encrypt na file na lampas sa 2 GB. I-upload muli ang file at piliin ang “Iimbak” sa halip na “Iimbak at protektahan”. Kung hindi lumalabas ang pagpiliang iyon, baguhin ang “Default na mode ng pag-upload” sa Mga Kagustuhan > Pag-encrypt."
   }
 }

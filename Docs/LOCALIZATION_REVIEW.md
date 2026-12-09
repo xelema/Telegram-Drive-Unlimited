@@ -2,6 +2,10 @@
 
 These translations and added plural forms require owner-arranged native-language review. Structural, interpolation, browser and layout checks do not establish linguistic quality. No entry below is approved by a native reviewer. The protected $5.00 USD one-time lifetime ad-free promise, three-device allowance, recovery, offline grace and no-subscription meaning must remain intact.
 
+## Encrypted upload size limit
+
+All 24 catalogs include `action_errors.encrypted_file_limit`. Native-language review is pending. Check that the message says encrypted files over 2 GB cannot be split yet, and that it names the same labels the app shows for the Store choice, the Store & protect choice, the Default upload mode setting and the Preferences > Encryption location.
+
 ## Existing-folder tip preference
 
 All 24 catalogs include `settings.show_existing_folder_tip` and `settings.show_existing_folder_tip_desc`. Native-language review is pending. Check that the switch clearly controls the visibility of the instructions and that the description identifies an existing Telegram channel as the folder source.

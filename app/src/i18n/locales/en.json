@@ -1635,6 +1635,7 @@
     "password": "That two-step verification password is incorrect. Check it and try again.",
     "verify_bundle": "Check the passphrase and your copy of the bundle.",
     "replace_keys": "This bundle lacks keys used by your vault. Replacing the vault can make files using those keys unreadable. Continue?",
-    "file_limit": "This file exceeds the Telegram size limit. Split it before uploading."
+    "file_limit": "This file exceeds the Telegram size limit. Split it before uploading.",
+    "encrypted_file_limit": "Encrypted files over 2 GB can't be split yet. Upload it again and choose \"Store\" instead of \"Store & protect\". If that choice doesn't appear, change \"Default upload mode\" in Preferences > Encryption."
   }
 }

@@ -43,6 +43,8 @@ integration, not an ad - but the app no longer shows advertisements to anyone.
 ### Limits worth knowing
 
 - Split files are download-only: no streaming, no preview and no share links.
+- Encrypted uploads are not split, so an encrypted file is still capped at 2 GB. To upload
+  a bigger file, choose **Store** instead of **Store & protect**.
 - Uploads from a remote URL are still capped at 2 GB.
 - Telegram Drive is not affiliated with Telegram FZ-LLC, and no Telegram account has
   literally unlimited storage.

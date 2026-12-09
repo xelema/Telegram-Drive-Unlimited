@@ -1642,6 +1642,7 @@
     "password": "Não foi possível verificar a senha.",
     "verify_bundle": "Confira a frase secreta e a sua cópia do pacote.",
     "replace_keys": "Faltam chaves neste pacote. Substituir o cofre pode tornar ilegíveis os arquivos que usam essas chaves. Continuar?",
-    "file_limit": "O arquivo excede o limite de tamanho do Telegram. Divida-o antes de enviar."
+    "file_limit": "O arquivo excede o limite de tamanho do Telegram. Divida-o antes de enviar.",
+    "encrypted_file_limit": "Arquivos criptografados com mais de 2 GB ainda não podem ser divididos. Envie o arquivo novamente e escolha “Armazenar” em vez de “Armazenar e proteger”. Se essa opção não aparecer, altere “Modo de envio padrão” em Preferências > Criptografia."
   }
 }

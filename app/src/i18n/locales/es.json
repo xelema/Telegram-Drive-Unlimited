@@ -1642,6 +1642,7 @@
     "password": "No se pudo verificar la contraseña.",
     "verify_bundle": "Comprueba la frase de contraseña y la copia del paquete.",
     "replace_keys": "Faltan claves en este paquete. Si sustituyes la bóveda, los archivos que usan esas claves podrían quedar ilegibles. ¿Continuar?",
-    "file_limit": "El archivo supera el límite de tamaño de Telegram. Divídelo antes de subirlo."
+    "file_limit": "El archivo supera el límite de tamaño de Telegram. Divídelo antes de subirlo.",
+    "encrypted_file_limit": "Los archivos cifrados de más de 2 GB aún no se pueden dividir. Vuelve a subir el archivo y elige «Almacenar» en lugar de «Almacenar y proteger». Si no aparece esa opción, cambia «Modo de carga predeterminado» en Preferencias > Cifrado."
   }
 }
