@@ -1642,6 +1642,7 @@
     "password": "Le mot de passe n’a pas pu être vérifié.",
     "verify_bundle": "Vérifiez la phrase secrète et votre copie du paquet.",
     "replace_keys": "Des clés manquent dans ce paquet. Remplacer le coffre risque de rendre illisibles les fichiers qui les utilisent. Continuer ?",
-    "file_limit": "Le fichier dépasse la taille limite de Telegram. Divisez-le avant l’envoi."
+    "file_limit": "Le fichier dépasse la taille limite de Telegram. Divisez-le avant l’envoi.",
+    "encrypted_file_limit": "Les fichiers chiffrés de plus de 2 GB ne peuvent pas encore être divisés. Renvoyez ce fichier en choisissant « Conserver » au lieu de « Conserver et protéger ». Si ce choix n’apparaît pas, modifiez « Mode de téléversement par défaut » dans Préférences > Chiffrement."
   }
 }

@@ -1635,6 +1635,7 @@
     "password": "Kata sandi tidak dapat diverifikasi.",
     "verify_bundle": "Periksa frasa sandi dan salinan bundel Anda.",
     "replace_keys": "Beberapa kunci tidak ada dalam bundel ini. Mengganti brankas dapat membuat berkas yang memakai kunci tersebut tidak bisa dibaca. Lanjutkan?",
-    "file_limit": "Berkas melebihi batas ukuran Telegram. Pecah berkas sebelum mengunggah."
+    "file_limit": "Berkas melebihi batas ukuran Telegram. Pecah berkas sebelum mengunggah.",
+    "encrypted_file_limit": "Berkas terenkripsi di atas 2 GB belum dapat dipecah. Unggah ulang berkas dan pilih “Simpan”, bukan “Simpan dan lindungi”. Jika pilihan itu tidak muncul, ubah “Mode unggahan bawaan” di Preferensi > Enkripsi."
   }
 }

@@ -1649,6 +1649,7 @@
     "password": "Nie udało się zweryfikować hasła.",
     "verify_bundle": "Sprawdź hasło i swoją kopię pakietu.",
     "replace_keys": "W pakiecie brakuje kluczy. Zastąpienie sejfu może uniemożliwić odczyt plików, które ich używają. Kontynuować?",
-    "file_limit": "Plik przekracza limit rozmiaru Telegrama. Podziel go przed wysłaniem."
+    "file_limit": "Plik przekracza limit rozmiaru Telegrama. Podziel go przed wysłaniem.",
+    "encrypted_file_limit": "Zaszyfrowanych plików większych niż 2 GB nie można jeszcze podzielić. Wyślij plik ponownie i wybierz „Zapisz” zamiast „Zapisz i chroń”. Jeśli ten wybór się nie pojawia, zmień „Domyślny tryb przesyłania” w Preferencje > Szyfrowanie."
   }
 }

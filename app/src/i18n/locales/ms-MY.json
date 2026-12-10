@@ -1635,6 +1635,7 @@
     "password": "Kata laluan tidak dapat disahkan.",
     "verify_bundle": "Semak frasa laluan dan salinan berkas pemulihan anda.",
     "replace_keys": "Berkas ini tidak mengandungi semua kunci. Menggantikan peti besi boleh menyebabkan fail yang menggunakan kunci tersebut tidak dapat dibaca. Teruskan?",
-    "file_limit": "Fail melebihi had saiz Telegram. Bahagikannya sebelum dimuat naik."
+    "file_limit": "Fail melebihi had saiz Telegram. Bahagikannya sebelum dimuat naik.",
+    "encrypted_file_limit": "Fail tersulit melebihi 2 GB belum boleh dibahagikan. Muat naik fail sekali lagi dan pilih “Simpan”, bukan “Simpan dan lindungi”. Jika pilihan itu tidak muncul, tukar “Mod muat naik lalai” dalam Keutamaan > Penyulitan."
   }
 }

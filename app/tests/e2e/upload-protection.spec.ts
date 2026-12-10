@@ -47,3 +47,27 @@ test('a failed protection dialog reload preserves existing transfers and permits
     expect(await nativeCalls(page, command)).toHaveLength(0);
   }
 });
+
+// Split parts are only made for Standard uploads. The native engine refuses an
+// encrypted file over 2 GB before sending anything, with the envelope's
+// TelegramLimit error. The fixture replays that failure: real encryption and
+// Telegram delivery are not exercised here.
+test('an encrypted upload over 2 GB explains how to upload it unencrypted instead of asking for a manual split', async ({ page }) => {
+  await desktopFixture(page, { populatedTransfers: true, encryptionReady: true, vaultState: 'unlocked' });
+  await page.goto('/');
+  const row = page.getByTestId('transfer-row-upload-active');
+  await expect(row).toBeVisible({ timeout: 30_000 });
+  await page.evaluate(() => {
+    const state = (window as any).__desktopTest;
+    const job = state.jobs.find((item: any) => item.id === 'upload-active');
+    Object.assign(job, {
+      status: 'failed', protectionMode: 'vault', totalBytes: 3_500_000_000, speedBytesPerSec: 0,
+      error: '[TelegramLimit] File exceeds Telegram size limit after encryption', errorCategory: 'other', revision: job.revision + 1,
+    });
+    state.emit('transfer-upserted', { ...job });
+  });
+  const explanation = 'Encrypted files over 2 GB can\'t be split yet. Upload it again and choose "Store" instead of "Store & protect". If that choice doesn\'t appear, change "Default upload mode" in Preferences > Encryption.';
+  await expect(page.getByText(`Upload failed for Fixture upload.bin: ${explanation}`, { exact: true })).toBeVisible();
+  await expect(row.getByRole('alert')).toHaveText(explanation);
+  await expect(page.getByText(/Split it before uploading/)).toHaveCount(0);
+});
