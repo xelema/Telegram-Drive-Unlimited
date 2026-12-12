@@ -939,14 +939,19 @@ async fn loopback_security_preserves_webviews_without_granting_cors_to_opaque_or
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    for (start, path) in [
+    // The fork ships no ad routes, so the media server is checked on its
+    // stream route: the handler refuses the missing stream token (403), and
+    // the CORS answer for a trusted webview origin must still be present.
+    for (start, path, accepted) in [
         (
             json!({"command":"start_api","key":"synthetic-key"}),
             "/api/v1/health",
+            200,
         ),
         (
             json!({"command":"start_stream_server","preferredPort":0}),
-            "/ad-banner",
+            "/stream/home/1",
+            403,
         ),
     ] {
         let server = app.ok(start);
@@ -963,7 +968,7 @@ async fn loopback_security_preserves_webviews_without_granting_cors_to_opaque_or
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(response.status(), accepted, "{path}");
             assert_eq!(response.headers()["access-control-allow-origin"], origin);
         }
         for method in [reqwest::Method::GET, reqwest::Method::OPTIONS] {
