@@ -655,6 +655,9 @@ pub async fn cmd_get_files(
 
         let mut chunk = Vec::new();
         let mut all_files = Vec::new();
+        // Fork compatibility: legacy ".tgdpart" sets are listed as one file
+        // each, published once the scan has seen all their parts.
+        let mut split_sets = crate::legacy_split::ListingGroups::default();
         let mut last_chunk_emitted = std::time::Instant::now();
         let mut metadata_reader = InventoryMetadataReader::new(
             &workspace_account,
@@ -709,6 +712,9 @@ pub async fn cmd_get_files(
                 )
                 .await?
             {
+                let Some(file) = split_sets.take(file) else {
+                    continue;
+                };
                 chunk.push(file);
                 file_count += 1;
 
@@ -746,6 +752,24 @@ pub async fn cmd_get_files(
                 ));
             }
             all_files.extend(publisher.publish(std::mem::take(&mut chunk)).await?);
+            drop(active);
+        }
+
+        let split_files = split_sets.collapse();
+        if !split_files.is_empty() {
+            let active = active_file_loads.read().await;
+            if active
+                .get(&registration_key)
+                .is_none_or(|current| current != &request_id)
+            {
+                return Ok(FolderLoadResult::incomplete(
+                    &workspace_account,
+                    folder_id,
+                    &request_id,
+                ));
+            }
+            file_count += split_files.len();
+            all_files.extend(publisher.publish(split_files).await?);
             drop(active);
         }
 

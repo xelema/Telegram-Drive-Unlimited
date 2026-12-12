@@ -344,19 +344,27 @@ async fn cmd_download_file_owned(
             "MULTIPART_DOWNLOAD_UNAVAILABLE: Cannot download individual multipart objects".into(),
         );
     }
+    // Fork compatibility: a legacy ".tgdpart" set downloads as one file. Its
+    // parts are plain documents and are read in order below.
+    let split_parts = crate::legacy_split::download_plan(&client, &peer, &msg).await?;
+    envelope_account.validate()?;
     let media = msg
         .media()
         .ok_or_else(|| "No media in message".to_string())?;
-    let encrypted_mode = resolve_remote_envelope(
-        &envelope_account,
-        &client,
-        folder_id,
-        message_id,
-        &media,
-        msg.text(),
-    )
-    .await?
-    .map(|record| record.protection_mode);
+    let encrypted_mode = if split_parts.is_some() {
+        None
+    } else {
+        resolve_remote_envelope(
+            &envelope_account,
+            &client,
+            folder_id,
+            message_id,
+            &media,
+            msg.text(),
+        )
+        .await?
+        .map(|record| record.protection_mode)
+    };
 
     if let Some(protection_mode) = encrypted_mode.as_deref() {
         if !crypto_state.get_features().read_enabled {
@@ -388,10 +396,21 @@ async fn cmd_download_file_owned(
         .await;
     }
     let declared_size = media_size(&media);
-    let mut digest = crate::workspace::content_hash::plaintext_document_id(&media, msg.text())
-        .map(|_| crate::workspace::content_hash::PlaintextDigest::default());
-    let expected_file_size = (declared_size > 0).then_some(declared_size);
-    let total_size = declared_size;
+    let (parts, mut digest) = match split_parts {
+        Some(parts) => (parts, None),
+        None => (
+            vec![crate::legacy_split::DownloadPart {
+                media: media.clone(),
+                size: declared_size,
+                sha256: None,
+            }],
+            crate::workspace::content_hash::plaintext_document_id(&media, msg.text())
+                .map(|_| crate::workspace::content_hash::PlaintextDigest::default()),
+        ),
+    };
+    let total_size: u64 = parts.iter().map(|part| part.size).sum();
+    let expected_file_size = (total_size > 0).then_some(total_size);
+    let part_count = parts.len();
 
     let mut bandwidth_reservation =
         BandwidthReservation::download(bw_state.inner().clone(), total_size)?;
@@ -412,7 +431,6 @@ async fn cmd_download_file_owned(
 
     // Stream into a private sibling file. The destination remains untouched
     // until the complete payload has been flushed, synced, and verified.
-    let mut download_iter = client.iter_download(&media);
     let destination = std::path::PathBuf::from(&actual_save_path);
     let parent = destination
         .parent()
@@ -429,81 +447,116 @@ async fn cmd_download_file_owned(
     let mut downloaded: u64 = 0;
     let mut last_emit_time = std::time::Instant::now();
     let mut last_emit_bytes: u64 = 0;
-    let mut chunk_retry_budget = net_config.retry_attempts();
-    let mut chunks_received: i32 = 0;
+    for (part_index, part) in parts.iter().enumerate() {
+        let media = &part.media;
+        let mut download_iter = client.iter_download(media);
+        let mut chunk_retry_budget = net_config.retry_attempts();
+        let mut chunks_received: i32 = 0;
+        let part_start = downloaded;
+        let mut part_hash = part
+            .sha256
+            .as_ref()
+            .map(|_| <sha2::Sha256 as sha2::Digest>::new());
 
-    while let Some(chunk) = download_iter.next().await.transpose() {
-        // Check cancellation
-        if state.cancelled_transfers.read().await.contains(&tid) {
-            state.cancelled_transfers.write().await.remove(&tid);
-            return Err("Transfer cancelled".to_string());
-        }
-
-        let bytes = match chunk {
-            Ok(b) => {
-                chunk_retry_budget = net_config.retry_attempts(); // reset on success
-                chunks_received += 1;
-                b
+        while let Some(chunk) = download_iter.next().await.transpose() {
+            // Check cancellation
+            if state.cancelled_transfers.read().await.contains(&tid) {
+                state.cancelled_transfers.write().await.remove(&tid);
+                return Err("Transfer cancelled".to_string());
             }
-            Err(e) => {
-                let err = map_error(&e);
-                if chunk_retry_budget > 0 {
-                    chunk_retry_budget -= 1;
-                    log::warn!(
-                        "Download chunk error (retries left: {}): {}",
-                        chunk_retry_budget,
-                        err
-                    );
-                    let delay = backoff_ms(
-                        0,
-                        net_config.retry_base_backoff_ms(),
-                        net_config.retry_max_backoff_ms(),
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                    // The iterator is spent after an error and would report
-                    // end of stream. Resume after the chunks already written.
-                    download_iter = client.iter_download(&media).skip_chunks(chunks_received);
-                    continue;
+
+            let bytes = match chunk {
+                Ok(b) => {
+                    chunk_retry_budget = net_config.retry_attempts(); // reset on success
+                    chunks_received += 1;
+                    b
                 }
-                return Err(format!("Download chunk error: {}", err));
+                Err(e) => {
+                    let err = map_error(&e);
+                    if chunk_retry_budget > 0 {
+                        chunk_retry_budget -= 1;
+                        log::warn!(
+                            "Download chunk error (retries left: {}): {}",
+                            chunk_retry_budget,
+                            err
+                        );
+                        let delay = backoff_ms(
+                            0,
+                            net_config.retry_base_backoff_ms(),
+                            net_config.retry_max_backoff_ms(),
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        // The iterator is spent after an error and would report
+                        // end of stream. Resume after the chunks already written.
+                        download_iter = client.iter_download(media).skip_chunks(chunks_received);
+                        continue;
+                    }
+                    return Err(format!("Download chunk error: {}", err));
+                }
+            };
+            pace_download(net_config, &transfer_account, state, &tid, bytes.len()).await?;
+            tokio::io::AsyncWriteExt::write_all(&mut file, &bytes)
+                .await
+                .map_err(|error| format!("Failed to write download staging file: {error}"))?;
+            if let Some(hash) = &mut digest {
+                hash.update(&bytes);
             }
-        };
-        pace_download(net_config, &transfer_account, state, &tid, bytes.len()).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, &bytes)
-            .await
-            .map_err(|error| format!("Failed to write download staging file: {error}"))?;
-        if let Some(hash) = &mut digest {
-            hash.update(&bytes);
-        }
-        downloaded += bytes.len() as u64;
+            if let Some(hash) = &mut part_hash {
+                sha2::Digest::update(hash, &bytes);
+            }
+            downloaded += bytes.len() as u64;
 
-        // Time-based progress emission (every 250ms)
-        if !tid.is_empty() {
-            let now = std::time::Instant::now();
-            let dt = now.duration_since(last_emit_time).as_secs_f64();
-            if dt >= 0.25 || downloaded >= total_size {
-                let speed = if dt > 0.0 {
-                    ((downloaded - last_emit_bytes) as f64 / dt) as u64
-                } else {
-                    0
-                };
-                let percent = if total_size > 0 {
-                    ((downloaded as f64 / total_size as f64) * 100.0).min(100.0) as u8
-                } else {
-                    0
-                };
-                let _ = app_handle.emit(
-                    "download-progress",
-                    ProgressPayload {
-                        id: tid.clone(),
-                        percent,
-                        uploaded_bytes: downloaded,
-                        total_bytes: total_size,
-                        speed_bytes_per_sec: speed,
-                    },
-                );
-                last_emit_time = now;
-                last_emit_bytes = downloaded;
+            // Time-based progress emission (every 250ms)
+            if !tid.is_empty() {
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last_emit_time).as_secs_f64();
+                if dt >= 0.25 || downloaded >= total_size {
+                    let speed = if dt > 0.0 {
+                        ((downloaded - last_emit_bytes) as f64 / dt) as u64
+                    } else {
+                        0
+                    };
+                    let percent = if total_size > 0 {
+                        ((downloaded as f64 / total_size as f64) * 100.0).min(100.0) as u8
+                    } else {
+                        0
+                    };
+                    let _ = app_handle.emit(
+                        "download-progress",
+                        ProgressPayload {
+                            id: tid.clone(),
+                            percent,
+                            uploaded_bytes: downloaded,
+                            total_bytes: total_size,
+                            speed_bytes_per_sec: speed,
+                        },
+                    );
+                    last_emit_time = now;
+                    last_emit_bytes = downloaded;
+                }
+            }
+        }
+
+        if part_count > 1 {
+            // A short part would silently corrupt the rebuilt file.
+            let written = downloaded - part_start;
+            if written != part.size {
+                return Err(format!(
+                    "Incomplete download of part {}/{}: expected {} bytes, received {} bytes",
+                    part_index + 1,
+                    part_count,
+                    part.size,
+                    written
+                ));
+            }
+            if let (Some(expected), Some(hash)) = (&part.sha256, part_hash) {
+                if format!("{:x}", sha2::Digest::finalize(hash)) != *expected {
+                    return Err(format!(
+                    "Corrupted part {}/{}: checksum mismatch (the stored data does not match what was uploaded)",
+                    part_index + 1,
+                    part_count
+                ));
+                }
             }
         }
     }

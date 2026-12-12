@@ -157,6 +157,11 @@ async fn rename_remote(
     if local_only == Some(true) {
         return Err("The protected document changed; refresh the folder".into());
     }
+    // Fork compatibility: a legacy ".tgdpart" set is renamed part by part,
+    // keeping each part's suffix and checksum.
+    let edits = crate::legacy_split::rename_edits(&client, &peer, message, new_name)
+        .await?
+        .unwrap_or_else(|| vec![(message_id, new_name.to_owned())]);
     let input_peer = match &peer {
         Peer::User(u) => {
             let (id, access_hash) = match &u.raw {
@@ -176,22 +181,24 @@ async fn rename_remote(
     };
 
     account.validate()?;
-    client
-        .invoke(&tl::functions::messages::EditMessage {
-            peer: input_peer,
-            id: message_id,
-            no_webpage: false,
-            invert_media: false,
-            message: Some(new_name.to_owned()),
-            media: None,
-            reply_markup: None,
-            entities: None,
-            schedule_date: None,
-            quick_reply_shortcut_id: None,
-            schedule_repeat_period: None,
-        })
-        .await
-        .map_err(|e| format!("Failed to rename file: {}", e))?;
+    for (id, caption) in edits {
+        client
+            .invoke(&tl::functions::messages::EditMessage {
+                peer: input_peer.clone(),
+                id,
+                no_webpage: false,
+                invert_media: false,
+                message: Some(caption),
+                media: None,
+                reply_markup: None,
+                entities: None,
+                schedule_date: None,
+                quick_reply_shortcut_id: None,
+                schedule_repeat_period: None,
+            })
+            .await
+            .map_err(|e| format!("Failed to rename file: {}", e))?;
+    }
 
     Ok(RenameKind::Caption)
 }
@@ -278,8 +285,16 @@ async fn delete_remote(
     if multipart::kind(&message) != Kind::Ordinary {
         return Err("MULTIPART_UNAVAILABLE".into());
     }
+    // Fork compatibility: deleting a legacy ".tgdpart" set removes every part
+    // that still exists, which also cleans up an interrupted set.
+    let ids = crate::legacy_split::resolve_parts(&client, &peer, &message, false)
+        .await?
+        .unwrap_or_else(|| vec![message_id]);
     account.validate()?;
-    delete_original(&client, &peer, &[message_id]).await
+    for batch in ids.chunks(100) {
+        delete_original(&client, &peer, batch).await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -477,6 +492,34 @@ pub(crate) async fn move_files(
             originals.push((msg, record));
         }
     }
+    // Fork compatibility: a legacy ".tgdpart" set moves with all its parts.
+    // Nothing extra is fetched unless a selected file is such a part.
+    let mut ids = ids.to_vec();
+    {
+        let selected: Vec<&Message> = originals.iter().map(|(msg, _)| msg).collect();
+        crate::legacy_split::expand_selection(client, &src, &selected, &mut ids)
+            .await
+            .map_err(|e| MoveFailure::new("FETCH_ERROR", e))?;
+    }
+    let selected_count = originals.len();
+    for batch in ids[selected_count..].chunks(100) {
+        account.validate()?;
+        let messages = mutation_messages(client, &src, batch)
+            .await
+            .map_err(|e| MoveFailure::new("FETCH_ERROR", e))?;
+        for (id, msg) in batch.iter().zip(messages) {
+            let msg = msg
+                .filter(|m| m.id() == *id && m.peer_ref().id == src.id())
+                .ok_or_else(|| {
+                    MoveFailure::new("MESSAGE_NOT_FOUND", "Refresh the source folder")
+                })?;
+            originals.push((msg, None));
+        }
+    }
+    if originals.len() != ids.len() {
+        return Err(MoveFailure::new("FETCH_ERROR", "Incomplete source lookup"));
+    }
+    let ids = ids.as_slice();
     let mut plan = MovePlan {
         changes: Vec::new(),
         protected: Vec::new(),

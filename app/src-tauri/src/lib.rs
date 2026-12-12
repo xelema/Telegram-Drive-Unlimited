@@ -73,6 +73,7 @@ mod external_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod heic;
 mod legacy_external;
+pub(crate) mod legacy_split;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod process_budget;
 pub mod process_util;
