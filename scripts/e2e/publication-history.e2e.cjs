@@ -80,3 +80,48 @@ test('strict publication proves the paired removal before accepting an identical
   const alreadyDeleted = commit(tree(), prior);
   range(commit(clean, alreadyDeleted, base), 1);
 });
+
+test('a two-parent merge may carry Android-guarded lines from an inspected parent but not add its own', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'td-inherit-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init', '-q');
+  const dir = path.join(cwd, 'app/src-tauri/src');
+  fs.mkdirSync(dir, { recursive: true });
+  const shared = path.join(dir, 'shared.rs');
+  const guarded = '#[cfg(target_os = "android")]\nfn mobile() {}\n';
+  const plain = Array.from({ length: 20 }, (_, i) => `fn desktop_${i}() {}\n`).join('');
+  const tree = () => { git('add', '-A', '--', 'app'); return git('write-tree'); };
+  const commit = (root, ...parents) => git('commit-tree', root, ...parents.flatMap(id => ['-p', id]), '-m', 'fixture');
+  fs.writeFileSync(shared, guarded + plain);
+  const base = commit(tree());
+  // The published side moved the guarded block. That history is already public.
+  fs.writeFileSync(shared, plain + guarded);
+  const published = commit(tree(), base);
+  // The incoming side keeps the block where it was and changes another file.
+  fs.writeFileSync(path.join(dir, 'other.rs'), 'fn incoming() {}\n');
+  fs.writeFileSync(shared, guarded + plain);
+  const incoming = commit(tree(), base);
+  const check = (expected, from, tip) => {
+    const result = spawnSync(process.execPath, [path.resolve(__dirname, '../check-android-publication.cjs'), '--repo', cwd, '--strict', '--range', from + '..' + tip], { cwd, encoding: 'utf8' });
+    assert.equal(result.status, expected, result.stderr + result.stdout);
+    return result;
+  };
+  // Against the published parent the merge shows the guard as added, but it
+  // only brings in the incoming parent's file, whose own edge was inspected.
+  const merge = commit(tree(), published, incoming);
+  check(0, published, merge);
+  // The same lines are refused when the parent that holds them was not inspected.
+  check(1, incoming, commit(tree(), incoming, published));
+  // A merge that also adds a line of its own to that file proves nothing.
+  fs.writeFileSync(shared, guarded + plain + 'fn resolution() {}\n');
+  const changed = check(1, published, commit(tree(), published, incoming));
+  assert.match(changed.stderr, /shared\.rs: added Android implementation/);
+  // A guard added against both parents is refused as before.
+  fs.writeFileSync(shared, guarded + guarded + plain);
+  check(1, published, commit(tree(), published, incoming));
+});

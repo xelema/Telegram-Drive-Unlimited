@@ -91,8 +91,9 @@ const cacheRemoval = 'index 7222fabe67a18d0cbf0afce1b650d348c27a076f..d4a7146cbf
 // Its IDs alone never authorize it. The original transition must be in this
 // same outgoing ancestry, and the merge may introduce no tree changes.
 const aggregateRemoval = 'index a4ccd92b00ab48e29e21d594ec1d16ddd05b5f2f..d4a7146cbf0e57ab824ca83353670b88c6be8196 100644';
-function inspectDelta(diff, origin, proveMerge = () => false) {
+function inspectDelta(diff, origin, proveMerge = () => false, edge = null) {
   let paired = false;
+  let skipped = false;
   let originalEdge = false;
   const options = [...diff, '--no-renames', '--diff-filter=ACMT'];
   inspectPaths(paths(...options, '--name-only', '-z', '--'), origin, true);
@@ -114,14 +115,22 @@ function inspectDelta(diff, origin, proveMerge = () => false) {
       file = line.slice(4).replace(/^b\//, '');
     } else if (line.startsWith('@@ ')) {
       inHunk = true;
-    } else if (file && line.startsWith('+') && privateCode.test(line)) {
+    } else if (edge && file && line.startsWith('+')) {
+      // Every added line, excepted or not, counts as added on this edge.
+      if (!edge.added.has(file)) edge.added.set(file, new Set());
+      edge.added.get(file).add(line);
+    }
+    if (inHunk && file && line.startsWith('+') && privateCode.test(line)) {
       if (removingCache && file === 'app/src-tauri/src/lib.rs' && line === '+#[cfg(target_os = "android")]') {
         paired = originalEdge;
+        skipped = true;
         continue;
       }
-      problems.add(`${file}: added Android implementation in ${origin}`);
+      if (edge) edge.flagged.push([file, line]);
+      else problems.add(`${file}: added Android implementation in ${origin}`);
     }
   }
+  if (edge) edge.skipped = skipped && originalEdge;
   return paired;
 }
 
@@ -129,6 +138,9 @@ function commitId(ref) {
   return output('rev-parse', '--verify', '--end-of-options', ref + '^{commit}').trim();
 }
 const inspected = new Set();
+// Commits whose content may carry a guard line that was never proven: a merge
+// edge that used the cache-removal exception, and every descendant of one.
+const untrusted = new Set();
 function inspectCommits(revisions) {
   const commits = output('rev-list', '--reverse', '--topo-order', '--parents', ...revisions, '--').trim().split('\n').filter(Boolean);
   const removals = new Set();
@@ -138,13 +150,39 @@ function inspectCommits(revisions) {
     const origin = commit.slice(0, 12);
     // Never combine parents. A deletion on another edge proves nothing.
     if (!parents.length) inspectDelta(['diff-tree', '--no-commit-id', '--root', '-r', commit], origin);
+    const edges = [];
     for (const parent of parents) {
       const proveMerge = () => parents.length === 2 && parent === parents[0]
         && git('merge-base', '--is-ancestor', parent, parents[1]).status === 0
         && output('rev-parse', commit + '^{tree}') === output('rev-parse', parents[1] + '^{tree}')
         && output('rev-list', parent + '..' + parents[1], '--').split('\n').some(id => removals.has(id));
-      const paired = inspectDelta(['diff-tree', '--no-commit-id', '-r', parent, commit], origin, proveMerge);
+      const edge = parents.length === 2 ? { parent, flagged: [], added: new Map() } : null;
+      const paired = inspectDelta(['diff-tree', '--no-commit-id', '-r', parent, commit], origin, proveMerge, edge);
       if (paired && parents.length === 1) removals.add(commit);
+      if (edge) edges.push(edge);
+      if (edge?.skipped || untrusted.has(parent)) untrusted.add(commit);
+    }
+    if (edges.length === 2) inspectMergeLines(edges, origin);
+  }
+}
+
+// A two-parent merge brings in lines that already existed in a parent. A diff
+// against one parent can show such lines as added when a file was rewritten,
+// even though the merge introduces nothing. A flagged line is excused only when
+// the other parent was inspected in this same run (so the line was checked on
+// its own edges) and is trusted, that parent's edge does not add it, and the
+// merge adds no line of its own to the file (no line is added against both
+// parents).
+function inspectMergeLines(edges, origin) {
+  for (const [index, edge] of edges.entries()) {
+    const other = edges[1 - index];
+    for (const [file, line] of edge.flagged) {
+      const otherAdded = other.added.get(file) || new Set();
+      const ownAdded = edge.added.get(file) || new Set();
+      const introduced = [...ownAdded].some(added => otherAdded.has(added));
+      if (!inspected.has(other.parent) || untrusted.has(other.parent) || otherAdded.has(line) || introduced) {
+        problems.add(`${file}: added Android implementation in ${origin}`);
+      }
     }
   }
 }
