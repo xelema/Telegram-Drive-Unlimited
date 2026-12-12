@@ -80,11 +80,23 @@ pub const ARGON2_PARALLELISM_FLOOR: u32 = 1;
 pub const ARGON2_PARALLELISM_CEILING: u32 = 8;
 pub const ARGON2_OUTPUT_LENGTH: usize = 32; // 256-bit output
 
-/// Telegram's approximate 2 GiB file size limit.
+/// Telegram's single-file limit in bytes.
 pub const TELEGRAM_MAX_FILE_SIZE: u64 = 2_000_000_000;
 
 /// Maximum ciphertext size after encryption (must stay under Telegram limit).
 pub const MAX_CIPHERTEXT_SIZE: u64 = TELEGRAM_MAX_FILE_SIZE;
+
+/// Maximum plaintext that fits even with the largest valid TDENC2 header.
+/// URL and temporary ZIP sources must fit in a single upload before the
+/// chosen credentials and encrypted metadata are assembled.
+pub const fn max_plaintext_size_for_telegram() -> u64 {
+    let bytes =
+        TELEGRAM_MAX_FILE_SIZE - MAX_HEADER_LENGTH as u64 - FINAL_RECORD_CIPHERTEXT_SIZE as u64;
+    let chunk = DEFAULT_CHUNK_SIZE as u64;
+    let tag = AEAD_TAG_LENGTH as u64;
+    let record = chunk + tag;
+    (bytes / record) * chunk + (bytes % record).saturating_sub(tag)
+}
 
 /// Key slot kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,4 +177,80 @@ pub fn validate_chunk_size(size: u32) -> Result<u32, crate::crypto::error::Crypt
         ));
     }
     Ok(size)
+}
+
+/// Previews must refuse either encryption marker before fetching any bytes.
+/// Other consumers distinguish confirmed envelopes from unverifiable media.
+#[derive(Clone, Copy)]
+pub enum PlaintextUse {
+    Preview,
+    Archive,
+    WorkspacePreview,
+    Sharing,
+    Api,
+    WebDav,
+}
+
+impl PlaintextUse {
+    fn refusal(self) -> &'static str {
+        match self {
+            Self::Preview => crate::error_codes::ENCRYPTED_PREVIEW_UNAVAILABLE,
+            Self::Archive => "ENCRYPTED_PREVIEW_UNAVAILABLE: Encrypted archives cannot be opened in the archive viewer",
+            Self::WorkspacePreview => "ENCRYPTED_PREVIEW_UNAVAILABLE: Open protected files through the unlocked vault",
+            Self::Sharing => "[ENCRYPTED_SHARE_UNAVAILABLE] Encrypted sharing is disabled until a credential-safe sharing flow is available",
+            Self::Api | Self::WebDav => "ENCRYPTED_ROUTE_UNAVAILABLE",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum PlaintextError {
+    Protected(&'static str),
+    Unknown(String),
+}
+
+impl From<PlaintextError> for String {
+    fn from(error: PlaintextError) -> Self {
+        match error {
+            PlaintextError::Protected(code) => code.into(),
+            PlaintextError::Unknown(error) => error,
+        }
+    }
+}
+
+pub async fn ensure_plaintext_media(
+    account: &crate::workspace::AccountGuard,
+    client: &grammers_client::Client,
+    folder: Option<i64>,
+    message: i32,
+    media: &grammers_client::types::Media,
+    caption: &str,
+    usage: PlaintextUse,
+) -> Result<(), PlaintextError> {
+    use PlaintextError::{Protected, Unknown};
+    crate::multipart::presentation::require_ordinary(media, caption).map_err(Unknown)?;
+    account.validate().map_err(Unknown)?;
+    if matches!(
+        usage,
+        PlaintextUse::Preview | PlaintextUse::Archive | PlaintextUse::WorkspacePreview
+    ) {
+        let name = match media {
+            grammers_client::types::Media::Document(document) => document.name(),
+            _ => "",
+        };
+        if crate::workspace::envelope_cache::suspected_envelope(name, caption) {
+            return Err(Protected(usage.refusal()));
+        }
+    }
+    let envelope = crate::commands::fs::resolve_remote_envelope(
+        account, client, folder, message, media, caption,
+    )
+    .await
+    .map_err(Unknown)?;
+    account.validate().map_err(Unknown)?;
+    if envelope.is_some() {
+        Err(Protected(usage.refusal()))
+    } else {
+        Ok(())
+    }
 }

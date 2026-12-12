@@ -1,3 +1,4 @@
+import { sanitizeDisplayName } from '../../../utils/displayName';
 import {useTranslation} from 'react-i18next';
 import { sourceFolder } from '../../../services/fileIdentity';
 import { useCallback, useState, useEffect, useSyncExternalStore } from 'react';
@@ -39,11 +40,16 @@ function hasThumbnail(filename: string): boolean {
 
 export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSelected, onClick, onContextMenu, activeFolderId, height, onToggleSelection, selectedIds, disableDrag = false }: FileCardProps) {
     useTranslation();
+    const name = sanitizeDisplayName(file.name);
     const sourceFolderId = sourceFolder(file, activeFolderId ?? null);
     const thumbnailVersion = useSyncExternalStore(subscribeImageCache, imageCacheVersion, imageCacheVersion);
     const actions = describeFileActions(file);
     const { isFolder } = actions;
-    const [thumbnail, setThumbnail] = useState<string | null>(null);
+    const [cachedImage, setThumbnail] = useState<string | null>(null);
+    const thumbnail = file.is_multipart ? null : cachedImage;
+    const showParts = file.is_multipart && file.part_count
+        && (file.encryption_state === 'plain' || file.encryption_state === 'encrypted_unlocked');
+    const previewName = file.is_multipart ? '' : file.name;
     const [thumbnailLoading, setThumbnailLoading] = useState(false);
     const [thumbnailReady, setThumbnailReady] = useState(false);
     const fileIds = selectedIds?.includes(file.id) ? selectedIds : [file.id];
@@ -55,7 +61,7 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
     } = useDraggable({
         id: `telegram-file-${file.folder_id ?? 'home'}-${file.id}`,
         disabled: isFolder || disableDrag,
-        data: { kind: 'telegram-files', fileIds, label: file.name },
+        data: { kind: 'telegram-files', fileIds, label: name },
     });
     const {
         setNodeRef: setDroppableNodeRef,
@@ -76,20 +82,20 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
     const { data: videoMeta, isLoading: videoMetaLoading } = useVideoMetadata(
         file.id,
         sourceFolderId,
-        file.name,
+        previewName,
     );
 
     // Cached HLS variants
     const { data: cachedVariants } = useCachedVariants(
         file.id,
         sourceFolderId,
-        file.name,
+        previewName,
     );
     const cachedQualities = (cachedVariants || []).filter(v => v.available).map(v => v.quality);
 
     // Lazy load thumbnail for image files
     useEffect(() => {
-        if (isFolder || !hasThumbnail(file.name)) return;
+        if (isFolder || file.is_multipart || !hasThumbnail(file.name)) return;
 
         let cancelled = false;
         const cached = getCachedThumbnail(file.id, sourceFolderId);
@@ -121,7 +127,7 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
             onKeyDown={event => { if (!isFolder && event.target === event.currentTarget) listeners?.onKeyDown?.(event); }}
             aria-disabled={undefined}
             role="group"
-            aria-label={file.name}
+            aria-label={name}
             onContextMenu={onContextMenu}
             onClick={onClick}
         >
@@ -137,7 +143,7 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
                         {!thumbnailReady && <Skeleton className="absolute inset-0 rounded-none" />}
                         <img
                             src={thumbnail}
-                            alt={file.name}
+                            alt={name}
                             loading="lazy"
                             decoding="async"
                             className={`h-full w-full object-cover transition-opacity duration-300 motion-reduce:transition-none ${thumbnailReady ? 'opacity-100' : 'opacity-0'}`}
@@ -166,7 +172,7 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
                 {/* Selection Checkmark */}
                 <button
                     type="button"
-                    aria-label={isSelected ? `Deselect ${file.name}` : `Select ${file.name}`}
+                    aria-label={isSelected ? `Deselect ${name}` : `Select ${name}`}
                     aria-pressed={isSelected}
                     disabled={!onToggleSelection}
                     onClick={(e) => {
@@ -180,12 +186,17 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
 
                 {/* File info overlay at bottom */}
                 <div className={`file-card-info absolute inset-x-0 bottom-0 z-[1] min-h-12 overflow-hidden px-2.5 py-2 ${thumbnail ? 'text-white' : 'text-app-text'}`}>
-                    <h2 className="block w-full min-w-0 truncate text-ui font-medium" title={file.name}>{file.name}</h2>
+                    <h2 className="block w-full min-w-0 truncate text-ui font-medium" title={name}><bdi dir="auto">{name}</bdi></h2>
                     <div className="file-card-metadata mt-0.5 flex h-4 w-full min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
-                        <p className={`shrink-0 text-metadata ${thumbnail ? 'text-white/70' : 'text-app-text-secondary'}`}>{file.sizeStr}</p>
+                        <p className={`shrink-0 text-metadata ${thumbnail ? 'text-white/70' : 'text-app-text-secondary'}`}>{file.is_multipart && !showParts ? 'TDMP1' : file.sizeStr}</p>
                         <EncryptionBadge state={file.encryption_state ?? 'plain'} className="shrink-0" />
-                        <VideoMetaBadge metadata={videoMeta} isLoading={videoMetaLoading} />
-                        {cachedQualities.length > 0 && (
+                        {showParts ? (
+                            <span className="shrink-0 rounded bg-app-accent/10 px-1 text-badge font-medium text-app-accent">
+                                {i18n.t('files.multipart_count', { count: file.part_count })}
+                            </span>
+                        ) : null}
+                        {!file.is_multipart && <VideoMetaBadge metadata={videoMeta} isLoading={videoMetaLoading} />}
+                        {!file.is_multipart && cachedQualities.length > 0 && (
                             <span className="inline-flex min-w-0 items-center gap-0.5 overflow-hidden">
                                 {cachedQualities.map(q => (
                                     <span key={q} className="inline-flex items-center gap-0.5 rounded bg-emerald-500/10 px-1 py-0.5 text-badge font-medium text-emerald-400">
@@ -200,18 +211,18 @@ export function FileCard({ file, onDelete, onDownload, onPreview, onShare, isSel
 
                 {/* Quick actions on hover */}
                 <div className="file-card-actions absolute end-2 top-2 z-10 flex max-w-[calc(100%-2.75rem)] gap-0.5 overflow-hidden rounded-control border border-white/10 bg-black/55 p-0.5 opacity-0 backdrop-blur-md transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.preview'),name:file.name})} onClick={(e) => { e.stopPropagation(); if (onPreview) onPreview() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.preview")}>
+                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.preview'),name})} onClick={(e) => { e.stopPropagation(); if (onPreview) onPreview() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.preview")}>
                         <Eye className="h-3.5 w-3.5" />
                     </button>
-                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.download'),name:file.name})} onClick={(e) => { e.stopPropagation(); onDownload() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.download")}>
+                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.download'),name})} onClick={(e) => { e.stopPropagation(); onDownload() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.download")}>
                         <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="w-3 h-3"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
                     </button>
                     {actions.canShare && onShare && (
-                        <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.share'),name:file.name})} onClick={(e) => { e.stopPropagation(); onShare() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.share")}>
+                        <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.share'),name})} onClick={(e) => { e.stopPropagation(); onShare() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:text-white" title={i18n.t("files.share")}>
                             <Link className="h-3.5 w-3.5" />
                         </button>
                     )}
-                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.delete'),name:file.name})} onClick={(e) => { e.stopPropagation(); onDelete() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:bg-red-500/70 hover:text-white" title={i18n.t("files.delete")}>
+                    <button type="button" aria-label={i18n.t('common.action_name',{action:i18n.t('files.delete'),name})} onClick={(e) => { e.stopPropagation(); onDelete() }} className="quiet-control file-action-btn flex h-7 w-7 items-center justify-center text-white/80 hover:bg-red-500/70 hover:text-white" title={i18n.t("files.delete")}>
                         <Trash2 className="h-3.5 w-3.5" />
                     </button>
                 </div>

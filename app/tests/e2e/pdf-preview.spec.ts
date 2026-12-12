@@ -1,27 +1,7 @@
 import { expect, test } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
 import { desktopFixture } from './desktop-fixture';
-
-/** One-page PDF whose whole page is filled blue; no fonts or external data. */
-function bluePagePdf(): string {
-  const content = '0 0 1 rg\n0 0 300 200 re\nf\n';
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << >> >>',
-    `<< /Length ${content.length} >>\nstream\n${content}endstream`,
-  ];
-  let body = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  objects.forEach((object, index) => {
-    offsets.push(body.length);
-    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
-  });
-  const xref = body.length;
-  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (const offset of offsets) body += `${String(offset).padStart(10, '0')} 00000 n \n`;
-  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(body, 'latin1').toString('base64');
-}
+import { bluePagePdf } from './pdf-fixture';
 
 // The document comes from the preview command as fixture bytes; Telegram
 // download and range streaming are outside this browser journey.
@@ -46,4 +26,50 @@ test('a PDF opens in the built-in viewer and its page is actually drawn', async 
   await page.keyboard.press('Escape');
   await expect(page.locator('canvas')).toHaveCount(0);
   await expect(page.getByRole('group', { name: 'Fixture report.pdf', exact: true })).toBeVisible();
+});
+
+for (const pages of [80, 1000]) test(`a long PDF renders its final page and releases canvases when the viewer closes (${pages} pages)`, async ({ page }, testInfo) => {
+  await desktopFixture(page, { pdfBase64: bluePagePdf(pages) });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Saved Messages', exact: true }).click();
+  await page.getByRole('button', { name: 'Switch to Grid', exact: true }).click();
+  await page.getByRole('group', { name: 'Fixture report.pdf', exact: true }).hover();
+  const started = Date.now();
+  await page.getByRole('button', { name: 'Preview Fixture report.pdf', exact: true }).click();
+  const viewer = page.getByRole('dialog', {name:'Fixture report.pdf',exact:true});
+  const first = viewer.getByRole('region', { name: `Page 1 of ${pages}`, exact: true });
+  await expect(first.locator('canvas[width]')).toBeVisible({timeout:30_000});
+  const firstMs = Date.now() - started;
+  const initialHeight = await first.evaluate(panel => panel.getBoundingClientRect().height);
+  expect(initialHeight).toBeGreaterThan(0);
+  const last = viewer.getByRole('region', { name: `Page ${pages} of ${pages}`, exact: true });
+  const jumpStarted = Date.now();
+  await last.scrollIntoViewIfNeeded();
+  await expect.poll(() => last.locator('canvas').evaluate((canvas: HTMLCanvasElement) => {
+    const context = canvas.getContext('2d');
+    return context && canvas.width > 0 && context.getImageData(4, 4, 1, 1).data[2];
+  }), {timeout:30_000}).toBe(255);
+  const finalMs = Date.now() - jumpStarted;
+  const metrics = await viewer.locator('canvas').evaluateAll((canvases: HTMLCanvasElement[]) => ({
+    mountedCanvases:canvases.length,
+    sizedCanvasBytes:canvases.reduce((sum,canvas) => sum + (canvas.hasAttribute('width') ? canvas.width * canvas.height * 4 : 0), 0),
+  }));
+  await expect(last).toBeInViewport();
+  await expect(first.locator('canvas')).toHaveCount(0);
+  expect(await first.evaluate(panel => panel.getBoundingClientRect().height)).toBeCloseTo(initialHeight, 0);
+  expect(metrics.mountedCanvases).toBeLessThan(20);
+  const output = testInfo.outputPath('long-pdf-measurement.json');
+  await writeFile(output, JSON.stringify({ pages, firstMs, finalMs, ...metrics }, null, 2));
+  await testInfo.attach('long-pdf-measurement', { contentType: 'application/json', path: output });
+  await last.focus();
+  await page.keyboard.press('Home');
+  await expect(first).toBeFocused();
+  await expect(first.locator('canvas[width]')).toBeVisible();
+  await expect(last.locator('canvas')).toHaveCount(0);
+  await page.keyboard.press('End');
+  await expect(last).toBeFocused();
+  await expect(last.locator('canvas[width]')).toBeInViewport();
+  await page.keyboard.press('Escape');
+  await expect(viewer).toHaveCount(0);
+  await expect(page.locator('canvas')).toHaveCount(0);
 });

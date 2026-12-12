@@ -10,6 +10,7 @@ export async function desktopFixture(page: Page, options: {
   syncPairs?: SyncPair[];
   syncStatus?: SyncStatus;
   accountFailures?: number;
+  multipleProfiles?: boolean;
   searchJourney?: boolean;
   holdFiles?: boolean;
   holdStartupHealth?: boolean;
@@ -19,6 +20,7 @@ export async function desktopFixture(page: Page, options: {
   update?: boolean;
   packageManaged?: boolean;
   signedOut?: boolean;
+  credentialRestart?: 'cmd_get_startup_health' | 'cmd_connect' | 'cmd_check_connection' | 'unauthorized';
   gatewaySeen?: boolean;
   /** Loopback port reported by the native startup check; defaults to the preferred port. */
   streamingPort?: number;
@@ -27,19 +29,29 @@ export async function desktopFixture(page: Page, options: {
   legacyNativeProxyPassword?: string;
   /** Base64 PDF listed as "Fixture report.pdf" and served through the preview command. */
   pdfBase64?: string;
+  pdfName?: string;
   rejectPdfStream?: boolean;
   heicBase64?: string;
   heicJpegBase64?: string;
   heicDecoderMissing?: boolean;
   video?: boolean;
+  multipart?: boolean;
+  rejectFirstStream?: boolean;
+  holdStream?: boolean;
+  protectedVideo?: boolean;
   extraPhoto?: boolean;
   holdThumbnails?: boolean;
   encryptionReady?: boolean;
   vaultState?: 'none' | 'locked' | 'unlocked';
+  transfers?: Array<Record<string, unknown>>;
+  workspaceFiles?: Array<Record<string, unknown>>;
   populatedTransfers?: boolean;
+  /** Controlled desktop activity snapshot for support-summary journeys. */
+  activityJobs?: any[];
   /** Persist the controlled native queue and its call history through document reload. */
   persistTransfersAcrossReload?: boolean;
   networkEnabled?: boolean;
+  protectedAlias?: boolean;
   platform?: 'windows' | 'android';
   isTelevision?: boolean;
 } = {}) {
@@ -54,6 +66,9 @@ export async function desktopFixture(page: Page, options: {
     const callbacks = new Map<number, (value: any) => void>();
     const listeners = new Map<number, { event: string; handler: number }>();
     let nextId = 1;
+    let releaseStream: (() => void) | undefined;
+    const streamGate = new Promise<void>(resolve => { releaseStream = resolve; });
+    let streamAttempts = 0;
     let releaseFiles: (() => void) | undefined;
     let releaseSupporter: (() => void) | undefined;
     const fileGate = new Promise<void>(resolve => { releaseFiles = resolve; });
@@ -65,14 +80,14 @@ export async function desktopFixture(page: Page, options: {
     const startupHealthGate=new Promise<void>(resolve=>{releaseStartupHealth=resolve;});
     const savedTransfers = options.persistTransfersAcrossReload ? JSON.parse(sessionStorage.getItem('desktop-e2e-native-transfers') || 'null') : null;
     const state = {
-      folderServiceOnline: false,
+      folderServiceOnline: false, releaseStream,
       vaultExists:options.vaultState !== undefined && options.vaultState !== 'none',
-      jobs: savedTransfers?.jobs ?? (options.populatedTransfers ? [
+      jobs: savedTransfers?.jobs ?? (options.transfers ?? (options.populatedTransfers ? [
         {id:'upload-active',direction:'upload',kind:'local_upload',status:'uploading',filename:'Fixture upload.bin',path:'/fixture/Fixture upload.bin'},
         {id:'upload-error',direction:'upload',kind:'local_upload',status:'failed',filename:'Fixture retry.bin',path:'/fixture/Fixture retry.bin',error:'Controlled transport failure'},
         {id:'download-active',direction:'download',kind:'download',status:'downloading',filename:'Fixture download.bin',messageId:42},
         {id:'download-done',direction:'download',kind:'download',status:'completed',filename:'Fixture finished.bin',messageId:43,downloadOutcome:'saved'},
-      ].map((job,index)=>({...job,ownerId:'101',folderId:9,progress:40,transferredBytes:400,totalBytes:1000,speedBytesPerSec:128,queuePosition:index,revision:1,createdAt:Date.now(),updatedAt:Date.now()})) as any[] : [] as any[]),
+      ] as any[] : [])).map((job,index)=>({ownerId:'101',folderId:9,progress:40,transferredBytes:400,totalBytes:1000,speedBytesPerSec:128,queuePosition:index,revision:1,createdAt:Date.now(),updatedAt:Date.now(),...job})) as any[],
       holdStartupHealth:options.holdStartupHealth??false,
       releaseStartupHealth:()=>{state.holdStartupHealth=false;releaseStartupHealth?.();},
       searchHold:false, searchFails:false, searchPageSize:256, searchBuilding:0, searchDuplicateIds:false, releaseSearch:()=>{state.searchHold=false;releaseSearch?.();},
@@ -91,16 +106,69 @@ export async function desktopFixture(page: Page, options: {
       releaseThumbnails: () => { state.holdThumbnails = false; releaseThumbnails?.(); },
       inventoryName: null as string | null, inventoryFailure: false, inventoryBuilding: 0, inventoryPresent: true, protectedInterrupted: false, vaultLocked: options.vaultState === 'locked',
       completedFileRequests: [] as { ownerId: string; requestId: string }[],
+      extraFiles: [] as any[],
       releaseFiles: () => { state.holdFiles = false; releaseFiles?.(); },
       releaseSupporter: () => { state.holdSupporter = false; releaseSupporter?.(); },
       emit: (event: string, payload: any) => {
         for (const [id, listener] of listeners) if (listener.event === event) callbacks.get(listener.handler)?.({ id, event, payload });
       },
     };
+    // Omit the new flag until a user opts in, like a pre-upgrade settings file.
+    const webdav = {
+      enabled: options.networkEnabled ?? false, running: options.networkEnabled ?? false,
+      port: 14202, supported: true, token_set: true, write_enabled: true, last_error: null,
+    };
+    let alias = 'original-secret.txt';
+    let releaseAlias: (() => void) | undefined;
+    const aliasGate = new Promise<void>(resolve => { releaseAlias = resolve; });
+    const aliasControl = { hold: false, release: releaseAlias };
+    if (options.protectedAlias) Object.assign(state, { aliasControl });
+    const profiles = {
+      primary_owner: 101, active_owner: 101 as number | null,
+      profiles: [
+        { owner_id: 101, display_name: 'Alice', username: 'alice', api_id: 12345 },
+        { owner_id: 202, display_name: 'B\u202Eob', username: 'b\u2066ob', api_id: 54321 },
+      ],
+    };
+    let releaseSwitch: (() => void) | undefined;
+    let releaseFilesB: (() => void) | undefined;
+    const switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+    const filesGate = new Promise<void>(resolve => { releaseFilesB = resolve; });
+    const accountControl = {
+      holdSwitch: false, releaseSwitch, holdFilesB: false, releaseFilesB,
+      select: (id: number | null) => {
+        profiles.active_owner = id;
+        state.owner = id ? String(id) : '';
+        state.vaultLocked = true;
+        state.emit('vault-locked', 'account_switch');
+        state.emit('account-switched', structuredClone(profiles));
+        return structuredClone(profiles);
+      },
+    };
+    if (options.multipleProfiles) {
+      Object.assign(state, { accountControl });
+      stores['config.json'].folders = [{ id: 9, name: 'Private A folder' }];
+    }
     const file = (id: number, folder: number | null, owner = state.owner) => ({
       id, folder_id: folder, ownerId: owner, name: `${owner === '101' ? 'Holiday' : 'Work'} ${folder === null ? 'saved' : 'folder'} ${options.heicBase64 ? 'photo.HEIC' : options.video ? 'video.mp4' : 'photo.jpg'}`,
       size: 1024, mime_type: options.heicBase64 ? 'image/heic' : options.video ? 'video/mp4' : 'image/jpeg', file_ext: options.heicBase64 ? 'heic' : options.video ? 'mp4' : 'jpg', created_at: '2026-09-07T12:00:00Z', folderName: folder === null ? 'Saved Messages' : 'Photos',
-      encryption_state: 'plain', is_favorite: false, type: 'image',
+      encryption_state: options.protectedVideo && !state.vaultLocked ? 'encrypted_unlocked' : 'plain',
+      is_multipart: options.multipart, is_favorite: false, type: 'image',
+    });
+    Object.assign(state, {
+      completeTransfer: (id: string, messageId: number) => {
+        const job = state.jobs.find(candidate => candidate.id === id);
+        if (!job) throw new Error(`Unknown fixture transfer ${id}`);
+        job.status = 'completed';
+        job.messageId = messageId;
+        job.revision = (job.revision ?? 0) + 1;
+        job.updatedAt = Date.now();
+        if (job.direction === 'upload') {
+          state.extraFiles = state.extraFiles.filter((candidate: any) => !(candidate.ownerId === job.ownerId && candidate.folder_id === job.folderId && candidate.id === messageId));
+          state.extraFiles.push({ ...file(messageId, job.folderId, job.ownerId), name: job.filename, file_ext: job.filename.split('.').pop()?.toLowerCase() ?? 'bin', type: 'file' });
+        }
+        state.emit('transfer-upserted', { ...job });
+      },
     });
     const image = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#284b63"/><circle cx="320" cy="240" r="150" fill="#98d8ea"/></svg>')}`;
     const status = () => ({
@@ -131,6 +199,17 @@ export async function desktopFixture(page: Page, options: {
           if (command === 'plugin:store|save') { if (state.saveFails) throw new Error('Storage unavailable'); persist(); return; }
           if (command === 'cmd_get_settings_sync_status') return {available:true,updated_at:1_790_000_000,device_id:'other-fixture-device',current_device:false};
           if (command === 'cmd_upload_settings_sync') return {available:true,updated_at:1_790_000_001,device_id:'this-fixture-device',current_device:true};
+          if (options.credentialRestart) {
+            if (command === 'cmd_store_api_hash') {
+              sessionStorage.setItem('fixture-secure-api-hash', args.apiHash);
+              return;
+            }
+            if (command === 'cmd_load_api_hash') return sessionStorage.getItem('fixture-secure-api-hash');
+            if (sessionStorage.getItem('fixture-interrupt-restore') === 'true') {
+              if (command === options.credentialRestart) throw new Error('Session restore is unavailable');
+              if (command === 'cmd_check_connection' && options.credentialRestart === 'unauthorized') return false;
+            }
+          }
           if (command === 'cmd_get_startup_health') {if(state.holdStartupHealth)await startupHealthGate;return { ready: true, streaming_port: options.streamingPort ?? 14201, streaming_port_is_fallback: (options.streamingPort ?? 14201) !== 14201 };}
           if (command === 'cmd_auth_qr_login') return 'tg://login?token=browser-fixture-only';
           if (command === 'cmd_auth_qr_poll') return { success: false };
@@ -169,9 +248,40 @@ export async function desktopFixture(page: Page, options: {
             if(state.searchHold)await searchGate;
             return {files:files.slice(offset,offset+limit),total:files.length,indexId:`search-${owner}`,nextOffset:offset+limit<files.length?offset+limit:null,indexed:true,complete:false,offline:true};
           }
+          if (options.multipleProfiles) {
+            if (command === 'cmd_get_enriched_folders' || command === 'cmd_scan_folders') {
+              return state.owner === '101' ? [{ id: 9, name: 'Private A folder' }] : [];
+            }
+            if (command === 'cmd_get_file_activity') {
+              const owner = state.owner;
+              if (accountControl.holdFilesB && owner === '202') await filesGate;
+              return [{ ...file(77, null, owner), name: owner === '101' ? 'secret-a.pdf' : 'work-b.pdf',
+                mime_type: 'application/pdf', file_ext: 'pdf', type: 'document' }];
+            }
+            if (command === 'cmd_list_profiles') return structuredClone(profiles);
+            if (command === 'cmd_switch_profile') {
+              if (accountControl.holdSwitch) await switchGate;
+              return accountControl.select(Number(args.ownerId));
+            }
+            if (command === 'cmd_begin_add_profile') return accountControl.select(null);
+            if (command === 'cmd_remove_profile') {
+              profiles.profiles = profiles.profiles.filter(profile => String(profile.owner_id) !== args.ownerId);
+              return structuredClone(profiles);
+            }
+            if (command === 'cmd_transfer_list') return state.jobs.filter(job => job.ownerId === state.owner);
+            if (['cmd_cleanup_list', 'cmd_cleanup_duplicates', 'cmd_pending_multipart'].includes(command)) return [];
+            if (command === 'cmd_offline_packs_list') return {
+              ownerId: state.owner, packs: [], freeBytes: 8192, reserveBytes: 0,
+              network: { known: true, connected: true, wifi: true },
+            };
+          }
           if (command === 'cmd_workspace_account') {
             if (state.accountFailures-- > 0) throw new Error('ACCOUNT_UNAVAILABLE: Session temporarily busy');
             return state.owner;
+          }
+          if (command === 'cmd_workspace_read') {
+            if (args.ownerId !== state.owner) throw new Error('ACCOUNT_CHANGED');
+            return { ownerId: state.owner, files: options.workspaceFiles ?? [], collections: [], searches: [], scans: [] };
           }
           if (options.exerciseFolderMutations && ['cmd_create_folder', 'cmd_rename_folder', 'cmd_delete_folder', 'cmd_scan_folders', 'cmd_get_enriched_folders'].includes(command)) {
             if (args.ownerId != null && args.ownerId !== state.owner) throw new Error('ACCOUNT_CHANGED');
@@ -207,6 +317,19 @@ export async function desktopFixture(page: Page, options: {
             return pair;
           }
           if (['cmd_get_groups', 'cmd_get_cached_files', 'cmd_get_sync_jobs', 'cmd_list_shares', 'cmd_list_cached_files'].includes(command)) return [];
+          if (options.protectedAlias) {
+            if (command === 'cmd_get_file_activity') return [{
+              ...file(71, null), type: 'file', mime_type: 'text/plain', file_ext: 'txt',
+              name: state.vaultLocked ? 'Protected file.tdenc' : alias,
+              encryption_state: state.vaultLocked ? 'encrypted_locked' : 'encrypted_unlocked',
+            }];
+            if (command === 'cmd_rename_file') {
+              if (state.vaultLocked) throw new Error('VAULT_LOCKED');
+              alias = args.newName;
+              if (aliasControl.hold) await aliasGate;
+              return;
+            }
+          }
           if (command === 'cmd_get_file_activity') return [file(42, 9)];
           if (command === 'cmd_touch_file_inventory') return state.inventoryPresent;
           if (command === 'cmd_get_files') {
@@ -221,10 +344,11 @@ export async function desktopFixture(page: Page, options: {
               throw new Error('VAULT_LOCKED: Publication revoked');
             }
             if (state.holdFiles && owner === '101') await fileGate;
-            const files = [{ ...file(42, args.folderId, owner), ...(state.inventoryName ? { name: state.inventoryName } : {}) }];
+            if (accountControl.holdFilesB && owner === '202') await filesGate;
+            const files = [{ ...file(42, args.folderId, owner), ...(state.inventoryName ? { name: state.inventoryName } : {}) }, ...state.extraFiles.filter((item: any) => item.ownerId === owner && item.folder_id === args.folderId)];
             if (options.extraPhoto) files.push({...file(43,args.folderId,owner),name:'Holiday second photo.jpg'});
             if (options.rejectPdfStream) files.push({ ...file(78, args.folderId, owner), name: 'Unavailable.pdf', file_ext: 'pdf', mime_type: 'application/pdf', size: 200 * 1024 * 1024, type: 'document' });
-            if (options.pdfBase64) files.push({ ...file(77, args.folderId, owner), name: 'Fixture report.pdf', mime_type: 'application/pdf', file_ext: 'pdf', type: 'document' });
+            if (options.pdfBase64) files.push({ ...file(77, args.folderId, owner), name: options.multipleProfiles ? (owner === '101' ? 'secret-a.pdf' : 'work-b.pdf') : (options.pdfName ?? 'Fixture report.pdf'), mime_type: 'application/pdf', file_ext: 'pdf', type: 'document' });
             const result = { ownerId: owner, folderId: args.folderId, requestId: args.requestId, files };
             state.emit('folder-load-chunk', result);
             state.completedFileRequests.push({ ownerId: owner, requestId: args.requestId });
@@ -235,10 +359,13 @@ export async function desktopFixture(page: Page, options: {
             return `data:image/jpeg;base64,${options.heicJpegBase64}`;
           }
           if (command === 'cmd_get_preview' && options.heicBase64) return `data:image/heic;base64,${options.heicBase64}`;
-          if (command === 'cmd_get_stream_info' && options.rejectPdfStream) throw new Error('Fixture stream unavailable');
+          if (command === 'cmd_get_stream_info') {
+            if (options.rejectPdfStream || (options.rejectFirstStream && streamAttempts++ === 0)) throw new Error('Fixture stream unavailable');
+            if (options.holdStream) await streamGate;
+            return { token: 'browser-fixture-token', base_url: `http://localhost:${options.streamingPort ?? 14201}`, operation_token: null };
+          }
           if (command === 'cmd_get_preview' && args.messageId === 78 && options.rejectPdfStream) return '/fixture/external.pdf';
           if (command === 'cmd_get_preview' && args.messageId === 77 && options.pdfBase64) return `data:application/pdf;base64,${options.pdfBase64}`;
-          if (command === 'cmd_get_stream_info') return { token: 'browser-fixture-token', base_url: `http://localhost:${options.streamingPort ?? 14201}`, operation_token: null };
           if (command === 'cmd_get_thumbnail' && options.video) {
             const owner = state.owner;
             const color = owner === '101' ? state.thumbnailVersion === 0 ? '#284b63' : '#bb8844' : '#994488';
@@ -303,10 +430,18 @@ export async function desktopFixture(page: Page, options: {
           if (command === 'cmd_get_encryption_settings' || command === 'cmd_update_encryption_settings') return args.settings ?? { default_mode: 'none' };
           if (command === 'cmd_get_file_encryption_info') return { state: 'plain', protection_mode: 'none' };
           if (command === 'cmd_transfer_list') return state.jobs;
-          if (command === 'cmd_transfer_enqueue_many') return args.requests.map((request: any) => ({
-            ...request, status: 'paused', progress: 0, transferredBytes: 0, totalBytes: request.totalBytes ?? 0,
-            speedBytesPerSec: 0, queuePosition: 0, revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
-          }));
+          if (command === 'cmd_transfer_activity') {
+            const jobs = (options.activityJobs ?? []).filter(job => job.ownerId === args.ownerId);
+            return { ownerId: args.ownerId, totalJobs: jobs.length, jobs: jobs.slice(0, 500), legacy: [] };
+          }
+          if (command === 'cmd_transfer_enqueue_many') {
+            const jobs = args.requests.map((request: any, index: number) => ({
+              ...request, status: 'paused', progress: 0, transferredBytes: 0, totalBytes: request.totalBytes ?? 0,
+              speedBytesPerSec: 0, queuePosition: state.jobs.length + index, revision: 1, createdAt: Date.now(), updatedAt: Date.now(),
+            }));
+            state.jobs.push(...jobs);
+            return jobs;
+          }
           if (options.populatedTransfers && /^cmd_transfer_(pause|resume|cancel|retry)(_all)?$/.test(command)) {
             const action=command.split('_')[2];
             const targets=state.jobs.filter(job=>job.ownerId===args.ownerId && (args.id ? job.id===args.id : job.direction===args.direction) && (
@@ -321,7 +456,12 @@ export async function desktopFixture(page: Page, options: {
             state.jobs=state.jobs.filter(job=>!ids.includes(job.id));for(const id of ids)state.emit('transfer-removed',id);return ids;
           }
           if (command === 'cmd_get_api_settings') return { enabled: options.networkEnabled ?? false, running: options.networkEnabled ?? false, port: 14201,key_set:true,last_error:null };
-          if (command === 'cmd_get_webdav_settings') return { enabled: options.networkEnabled ?? false, running: options.networkEnabled ?? false, port: 14202,supported:true,token_set:true,write_enabled:true,last_error:null };
+          if (command === 'cmd_get_webdav_settings') return structuredClone(webdav);
+          if (command === 'cmd_update_webdav_settings') {
+            Object.assign(webdav, { enabled: args.enabled, running: args.enabled, port: args.port, write_enabled: args.writeEnabled });
+            if (args.exposeUnlockedEncrypted !== undefined) Object.assign(webdav, { expose_unlocked_encrypted: args.exposeUnlockedEncrypted });
+            return structuredClone(webdav);
+          }
           if (command === 'cmd_get_offline_cache_status') return { files: [], total_bytes: 0, max_bytes: 1_000_000_000 };
           if (command === 'cmd_get_installation_info') return { managedByPackageManager: options.packageManaged ?? false, packageManager: options.packageManaged ? 'pacman' : null };
           if (command === 'plugin:updater|check') return state.update ? { rid: 100, currentVersion: '3.9.0', version: '3.9.6', body: 'Reliability update' } : null;

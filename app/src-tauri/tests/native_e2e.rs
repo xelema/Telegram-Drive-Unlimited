@@ -9,8 +9,58 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[path = "native_e2e/archive_bounds.rs"]
+mod archive_bounds;
+#[path = "native_e2e/encrypted_dav.rs"]
+mod encrypted_dav;
+#[path = "native_e2e/encrypted_moves.rs"]
+mod encrypted_moves;
+#[path = "native_e2e/encrypted_resume.rs"]
+mod encrypted_resume;
+#[path = "native_e2e/export_journal.rs"]
+mod export_journal;
+#[cfg(unix)]
+#[path = "native_e2e/flood_wait.rs"]
+mod flood_wait;
+#[cfg(unix)]
+#[path = "native_e2e/integrations.rs"]
+mod integrations;
+#[cfg(unix)]
+#[path = "native_e2e/local_staging.rs"]
+mod local_staging;
+#[path = "native_e2e/media_policy.rs"]
+mod media_policy;
+#[cfg(unix)]
+#[path = "native_e2e/multipart.rs"]
+mod multipart;
+#[cfg(unix)]
+#[path = "native_e2e/multipart_download.rs"]
+mod multipart_download;
+#[cfg(unix)]
+#[path = "native_e2e/multipart_resume.rs"]
+mod multipart_resume;
+#[path = "native_e2e/offline_export.rs"]
+mod offline_export;
+#[path = "native_e2e/organization.rs"]
+mod organization;
+#[cfg(unix)]
+#[path = "native_e2e/profiles.rs"]
+mod profiles;
+#[cfg(unix)]
+#[path = "native_e2e/remote_upload.rs"]
+mod remote_upload;
+#[path = "native_e2e/sync_paths.rs"]
+mod sync_paths;
+#[path = "native_e2e/sync_transactions.rs"]
+mod sync_transactions;
 #[path = "native_e2e/upload_order.rs"]
 mod upload_order;
+
+#[cfg(unix)]
+#[path = "native_e2e/multipart_surfaces.rs"]
+mod multipart_surfaces;
+#[path = "native_e2e/transfer_activity.rs"]
+mod transfer_activity;
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -57,7 +107,21 @@ struct Backend {
 const NATIVE_FIXTURE_STARTUP: Duration = Duration::from_secs(120);
 impl Backend {
     fn start(root: &Path) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_native-e2e-driver"));
+        Self::start_with(root, Command::new(env!("CARGO_BIN_EXE_native-e2e-driver")))
+    }
+
+    fn start_with(root: &Path, mut command: Command) -> Self {
+        if root.join(".integration-home").exists() {
+            let root = root.canonicalize().unwrap();
+            command
+                .env("HOME", &root)
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_CONFIG_HOME", root.join("config"));
+        }
+        if root.join("rest-scratch").is_dir() {
+            command.env("TMPDIR", root.join("rest-scratch"));
+        }
         if root.join(".native-e2e-timezone").exists() {
             command.env(
                 "TZ",
@@ -196,14 +260,15 @@ impl Drop for Backend {
     }
 }
 
-#[actix_web::test]
-async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activation() {
+const RECEIPT_FILE: &str = "supporter-entitlement-v1.json";
+const RECEIPT_CODE: &str = "TEST-RECEIPT-FOR-DISPOSABLE-DEVICE";
+
+fn start_receipt_fixture(fixture: &Fixture) -> (String, u16, actix_web::dev::ServerHandle) {
     use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD as b64, Engine};
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
 
-    let fixture = Fixture::new();
     let signer = SigningKey::from_bytes(&[32; 32]);
     let device = b64.encode(SigningKey::from_bytes(&[73; 32]).verifying_key().to_bytes());
     let now = std::time::SystemTime::now()
@@ -219,28 +284,37 @@ async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activ
         "{encoded}.{}",
         b64.encode(signer.sign(encoded.as_bytes()).to_bytes())
     );
-    let receipt_code = "TEST-RECEIPT-FOR-DISPOSABLE-DEVICE";
     let response =
-        json!({"status":"completed","entitlement_token":token,"recovery_code":receipt_code});
-    let file = "supporter-entitlement-v1.json";
+        json!({"status":"completed","entitlement_token":token,"recovery_code":RECEIPT_CODE});
     fixture.write(
         "fixture-verifier.pub",
         b64.encode(signer.verifying_key().to_bytes()),
     );
     fixture.write(
-        file,
+        RECEIPT_FILE,
         json!({"device_public_key":device, "checkout_claim_id":"fixture-claim"}).to_string(),
     );
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
+    let root = fixture.0.clone();
     let server = HttpServer::new(move || {
-        App::new().app_data(web::Data::new(response.clone())).route(
+        App::new()
+        .app_data(web::Data::new(response.clone()))
+        .app_data(web::Data::new(root.clone()))
+        .route(
             "/v1/checkout/fixture-claim/status",
-            web::get().to(|req: HttpRequest, body: web::Data<Value>| async move {
+            web::get().to(|req: HttpRequest, body: web::Data<Value>, root: web::Data<PathBuf>| async move {
                 assert_eq!(
                     req.headers().get("Authorization").unwrap(),
                     "Bearer fixture-secret"
                 );
+                // The client already loaded the claim. Block only the final
+                // destination so replacement fails after both credential writes.
+                if root.join("block-receipt-commit").exists() {
+                    let path = root.join(RECEIPT_FILE);
+                    std::fs::rename(&path, root.join("saved-receipt")).unwrap();
+                    std::fs::create_dir(&path).unwrap();
+                }
                 HttpResponse::Ok().json(body.get_ref())
             }),
         )
@@ -251,6 +325,81 @@ async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activ
     .run();
     let handle = server.handle();
     actix_web::rt::spawn(server);
+    (token, port, handle)
+}
+
+fn assert_no_temporary_files(dir: &Path) {
+    for item in std::fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        assert!(path.extension().is_none_or(|ext| ext != "tmp"), "{path:?}");
+    }
+}
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn concurrent_settings_and_activation_persist_complete_private_records() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    let (token, port, handle) = start_receipt_fixture(&fixture);
+    actix_web::rt::task::spawn_blocking(move || {
+        let mut app = Backend::start(&fixture.0);
+        app.ok(json!({"command":"seed_account","owner":101}));
+        app.ok(json!({"command":"integration_prepare"}));
+        let result =
+            app.ok(json!({"command":"integration_persist_settings","action":"poll","port":port}));
+        let data = Path::new(result["data"].as_str().unwrap());
+        assert!(data.starts_with(fixture.0.canonicalize().unwrap()));
+        let read = |path: PathBuf| -> Value {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{path:?}");
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let api = read(data.join("api_settings.json"));
+        let dav = read(data.join("webdav_settings.json"));
+        assert_eq!(api["enabled"], false);
+        assert_eq!(api["port"], 8550);
+        assert_eq!(dav["enabled"], false);
+        assert_eq!(dav["write_enabled"], false);
+        assert_eq!(dav["port"], 8551);
+        for (hash, results) in [
+            (&api["key_hash"], &result["rest"]),
+            (&dav["token_hash"], &result["dav"]),
+        ] {
+            let hashes = results.as_array().unwrap();
+            assert_eq!(hashes.len(), 2);
+            assert_ne!(hashes[0], hashes[1]);
+            assert!(hashes.contains(hash));
+        }
+        assert_eq!(read(fixture.path("bandwidth.json"))["limit_bytes"], 131072);
+        let state = read(fixture.path(RECEIPT_FILE));
+        assert!(state["entitlement_token"] == token);
+        assert!(state["checkout_claim_id"].is_null());
+        assert!(!state.to_string().contains(RECEIPT_CODE));
+        assert_no_temporary_files(data);
+        assert_no_temporary_files(&fixture.0);
+        app.stop();
+        let mut app = Backend::start(&fixture.0);
+        assert_eq!(
+            app.ok(json!({"command":"bandwidth_read"}))["limit_bytes"],
+            131072
+        );
+        let receipt = app.ok(json!({"command":"supporter_local_receipt","action":"read"}));
+        assert!(receipt["code"] == RECEIPT_CODE);
+        app.stop();
+    })
+    .await
+    .unwrap();
+    handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activation() {
+    let fixture = Fixture::new();
+    let (token, port, handle) = start_receipt_fixture(&fixture);
+    let file = RECEIPT_FILE;
+    let receipt_code = RECEIPT_CODE;
     actix_web::rt::task::spawn_blocking(move || {
         let mut app = Backend::start(&fixture.0);
         let read = json!({"command":"supporter_local_receipt", "action":"read"});
@@ -274,8 +423,16 @@ async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activ
         std::fs::remove_dir(fixture.path("fixture-pending-receipt")).unwrap();
         // Both credential writes can succeed before the final JSON commit.
         // Preserve access to the code while the original claim remains retryable.
-        std::fs::create_dir(fixture.path("supporter-entitlement-v1.json.tmp")).unwrap();
-        app.failure(poll.clone());
+        fixture.write("block-receipt-commit", b"");
+        let failed = app.failure(poll.clone());
+        assert!(
+            failed.starts_with("Unable to commit supporter state:"),
+            "{failed}"
+        );
+        std::fs::remove_file(fixture.path("block-receipt-commit")).unwrap();
+        std::fs::remove_dir(fixture.path(file)).unwrap();
+        std::fs::rename(fixture.path("saved-receipt"), fixture.path(file)).unwrap();
+        assert_no_temporary_files(&fixture.0);
         app.stop();
         let mut app = Backend::start(&fixture.0);
         let interrupted = app.ok(read.clone());
@@ -284,7 +441,6 @@ async fn paid_receipt_survives_restart_until_acknowledged_without_changing_activ
             json!({"command":"supporter_local_receipt", "action":"ack", "id":interrupted["id"]}),
         );
         assert_eq!(app.ok(read.clone()), interrupted);
-        std::fs::remove_dir(fixture.path("supporter-entitlement-v1.json.tmp")).unwrap();
         assert_eq!(app.ok(poll), true);
         app.stop();
         let mut app = Backend::start(&fixture.0);
@@ -423,6 +579,82 @@ fn database_upgrade_preserves_legacy_rows_and_backup_across_process_restarts() {
         .contains("supports up to"));
     app.stop();
     assert_eq!(fixture.read("shares.db"), before);
+}
+
+#[test]
+fn qr_sign_in_imports_on_the_target_dc_and_hands_off_to_two_step_verification() {
+    // Telegram replies are controlled. The child uses the real session database
+    // and password command lifecycle, without a network runner.
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    let result = app.ok(json!({"command":"qr_sign_in","outcome":"migrate"}));
+    assert_eq!(result["reply"]["status"], "password_required");
+    assert_eq!(result["reply"]["hint"], "qr hint");
+    assert_eq!(result["initial"]["url"], "tg://login?token=AQ");
+    assert_eq!(result["dc"], 4);
+    assert_eq!(result["imports"], 1);
+    assert_eq!(result["exports"], 2);
+    assert_eq!(result["waiting"]["status"], "pending");
+    assert!(result["waiting"]["url"].is_null());
+    assert!(result["reply"]["url"].is_null());
+    app.failure(json!({"command":"capture_account","owner":"101"}));
+    let rejected = app.failure(json!({"command":"password_challenge_submit","outcome":"reject"}));
+    assert!(rejected.contains("incorrect"));
+    let admitted =
+        app.ok(json!({"command":"password_challenge_submit","outcome":"accept_renewed"}));
+    assert_eq!(admitted["next_step"], "dashboard");
+    app.stop();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"capture_account","owner":"101"}));
+    app.stop();
+}
+
+#[test]
+fn qr_sign_in_migrated_authorization_survives_a_restart() {
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    let result = app.ok(json!({"command":"qr_sign_in","outcome":"success"}));
+    assert_eq!(result["reply"]["status"], "authorized");
+    assert_eq!(result["imports"], 1);
+    app.stop();
+    let db = sqlite::open(fixture.0.join("telegram.session")).unwrap();
+    let mut dc = db.prepare("SELECT dc_id FROM dc_home").unwrap();
+    assert_eq!(dc.next().unwrap(), sqlite::State::Row);
+    assert_eq!(dc.read::<i64, _>(0).unwrap(), 4);
+    drop(dc);
+    drop(db);
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"capture_account","owner":"101"}));
+    app.stop();
+}
+
+#[test]
+fn qr_sign_in_handles_direct_password_and_rejects_cancelled_migration() {
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    let result = app.ok(json!({"command":"qr_sign_in","outcome":"direct"}));
+    assert_eq!(result["reply"]["status"], "password_required");
+    assert_eq!(result["imports"], 0);
+    assert_eq!(result["dc"], result["originalDc"]);
+    let cancelled = app.ok(json!({"command":"qr_sign_in","outcome":"cancel_import"}));
+    assert_eq!(
+        cancelled["error"],
+        "This sign-in was replaced by a newer attempt."
+    );
+    assert_eq!(cancelled["imports"], 1);
+    assert_eq!(cancelled["dc"], cancelled["originalDc"]);
+    let stale = app.ok(json!({"command":"qr_sign_in","outcome":"reconnect_import"}));
+    assert_eq!(
+        stale["error"],
+        "This sign-in was replaced by a newer attempt."
+    );
+    assert_eq!(stale["dc"], stale["originalDc"]);
+    assert_eq!(
+        app.failure(json!({"command":"password_challenge_submit","outcome":"reject"})),
+        "No password session found"
+    );
+    app.failure(json!({"command":"capture_account","owner":"101"}));
+    app.stop();
 }
 
 #[test]
@@ -698,6 +930,144 @@ fn disconnected_folder_changes_fail_without_touching_local_records() {
     app.stop();
 }
 
+#[tokio::test]
+async fn loopback_security_preserves_webviews_without_granting_cors_to_opaque_origins() {
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (start, path) in [
+        (
+            json!({"command":"start_api","key":"synthetic-key"}),
+            "/api/v1/health",
+        ),
+        (
+            json!({"command":"start_stream_server","preferredPort":0}),
+            "/ad-banner",
+        ),
+    ] {
+        let server = app.ok(start);
+        let url = format!("{}{path}", server["url"].as_str().unwrap());
+        for origin in [
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+            "http://localhost:1420",
+        ] {
+            let response = client
+                .get(&url)
+                .header("Origin", origin)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200, "{path}");
+            assert_eq!(response.headers()["access-control-allow-origin"], origin);
+        }
+        for method in [reqwest::Method::GET, reqwest::Method::OPTIONS] {
+            let response = client
+                .request(method, &url)
+                .header("Origin", "null")
+                .header("Access-Control-Request-Method", "GET")
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "{path} allows an opaque origin"
+            );
+        }
+        // Check Host before CORS preflight can answer.
+        let response = client
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("Host", "attacker.example:8550")
+            .header("Origin", "tauri://localhost")
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 421);
+        assert!(!response
+            .headers()
+            .contains_key("access-control-allow-origin"));
+    }
+    app.stop();
+}
+
+#[tokio::test]
+async fn loopback_security_binds_http_authorities_to_each_listeners_actual_port() {
+    use reqwest::Method;
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let token = "a".repeat(64);
+    let dav_root = format!("/dav/{token}/");
+    // The fork ships no sponsor listener or ad routes, so the media server is
+    // checked on its stream route: a correct Host reaches the handler, which
+    // refuses the missing stream token (403). A wrong Host never gets there.
+    for (start, method, path, accepted) in [
+        (
+            json!({"command":"start_api","key":"synthetic-key"}),
+            Method::GET,
+            "/api/v1/health",
+            200,
+        ),
+        (
+            json!({"command":"start_webdav","token":token}),
+            Method::OPTIONS,
+            &dav_root[..],
+            200,
+        ),
+        (
+            json!({"command":"start_stream_server","preferredPort":0}),
+            Method::GET,
+            "/stream/home/1",
+            403,
+        ),
+    ] {
+        let server = app.ok(start);
+        let url = format!("{}{path}", server["url"].as_str().unwrap());
+        let port = reqwest::Url::parse(&url).unwrap().port().unwrap();
+        for (host, expected) in [
+            (format!("127.0.0.1:{port}"), accepted),
+            (format!("localhost:{port}"), accepted),
+            (format!("[::1]:{port}"), accepted),
+            ("attacker.example:8550".into(), 421),
+            (format!("attacker.example:{port}"), 421),
+            (format!("localhost:{}", port - 1), 421),
+            ("localhost".into(), 421),
+        ] {
+            let response = client
+                .request(method.clone(), &url)
+                .header("Host", &host)
+                .header("X-Forwarded-Host", format!("127.0.0.1:{port}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "listener {port}, Host {host}");
+        }
+        let response = client
+            .request(method, &url)
+            .header("Origin", "null")
+            .send()
+            .await
+            .unwrap();
+        assert!(!response
+            .headers()
+            .contains_key("access-control-allow-origin"));
+    }
+    app.stop();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn media_server_uses_the_preferred_port_and_falls_back_when_it_is_taken() {
     let client = reqwest::Client::builder()
@@ -706,7 +1076,7 @@ async fn media_server_uses_the_preferred_port_and_falls_back_when_it_is_taken() 
         .unwrap();
 
     // Another process holds the preferred port: the server still starts and
-    // the sponsor page policy names the port that is really listening.
+    // reports the port that is really listening.
     let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taken = occupied.local_addr().unwrap().port();
     let fixture = Fixture::new();
@@ -1204,8 +1574,8 @@ fn sync_finishes_an_interrupted_upload_after_restart_without_downloading_it_agai
     // Both uploads reached Telegram, but the engine stopped before it could
     // read a.txt's message back. b.txt was verified.
     let recorded = app.ok(json!({"command":"sync_record","results":[
-        {"relativePath":"a.txt","action":"upload","success":true,"messageId":31},
-        {"relativePath":"b.txt","action":"upload","success":true,"messageId":32},
+        {"relativePath":"a.txt","action":"upload","success":true,"messageId":31,"publicationProof":{"messageId":31,"documentId":9031,"storedSize":800}},
+        {"relativePath":"b.txt","action":"upload","success":true,"messageId":32,"publicationProof":{"messageId":32,"documentId":9032,"storedSize":15}},
     ],"uploadedFiles":[telegram_file(32, Some("b.txt"), "b.txt", 15)]}));
     assert_eq!(recorded, json!({"journaledUploads":2,"verifiedUploads":1}));
     let states = app.ok(json!({"command":"sync_state","pairId":pair}));
@@ -1269,6 +1639,125 @@ fn sync_finishes_an_interrupted_upload_after_restart_without_downloading_it_agai
 }
 
 #[test]
+fn sync_restart_refuses_replaced_and_unproven_upload_receipts_without_touching_either_copy() {
+    for (protected, changed_size, proven, missing) in [
+        (false, false, true, false),
+        (false, true, true, false),
+        (true, false, true, false),
+        (true, true, true, false),
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, false, true, true),
+    ] {
+        let fixture = Fixture::new();
+        let folder = sync_folder(&fixture);
+        std::fs::write(folder.join("receipt.txt"), b"original local contents").unwrap();
+        let mut app = Backend::start(&fixture.0);
+        app.ok(json!({"command":"database"}));
+        let pair = app.ok(json!({"command":"sync_seed_pair","folder":"library"}))["pairId"]
+            .as_i64()
+            .unwrap();
+        app.ok(json!({"command":"sync_cycle","pairId":pair,"remoteFiles":[]}));
+        let mut result =
+            json!({"relativePath":"receipt.txt","action":"upload","success":true,"messageId":31});
+        let stored_size = if protected { 800 } else { 23 };
+        if proven {
+            result["publicationProof"] =
+                json!({"messageId":31,"documentId":9031,"storedSize":stored_size});
+        }
+        app.ok(json!({"command":"sync_record","results":[result],"uploadedFiles":[]}));
+        app.stop();
+        let mut replacement = telegram_file(
+            31,
+            Some(if protected {
+                "opaque.tdenc"
+            } else {
+                "receipt.txt"
+            }),
+            if protected { "TDENC2" } else { "receipt.txt" },
+            stored_size + u64::from(changed_size),
+        );
+        if proven {
+            replacement["mediaId"] = json!(99_999);
+        }
+        let remote = if missing {
+            json!([])
+        } else {
+            json!([replacement])
+        };
+        let mut app = Backend::start(&fixture.0);
+        let plan = app.ok(json!({"command":"sync_cycle","pairId":pair,"remoteFiles":remote}));
+        assert_eq!(
+            planned(&plan),
+            planned_pairs(&[("receipt.txt", "conflict")]),
+            "{plan}"
+        );
+        assert!(plan["baselined"].as_array().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read(folder.join("receipt.txt")).unwrap(),
+            b"original local contents"
+        );
+        assert!(sync_states(&mut app, pair).contains(&("receipt.txt".into(), "conflict".into())));
+        app.stop();
+    }
+}
+
+#[test]
+fn sync_cleanup_after_restart_requires_the_original_replacement_document_before_deleting_old() {
+    for case in ["valid", "replaced", "missing", "legacy", "old_changed"] {
+        let fixture = Fixture::new();
+        let folder = sync_folder(&fixture);
+        std::fs::write(folder.join("replace.txt"), b"local source").unwrap();
+        let mut app = Backend::start(&fixture.0);
+        app.ok(json!({"command":"database"}));
+        app.ok(json!({"command":"seed_account","owner":101}));
+        let pair = app.ok(json!({"command":"sync_seed_pair","folder":"library"}))["pairId"]
+            .as_i64()
+            .unwrap();
+        app.ok(json!({"command":"sync_cycle","pairId":pair,"remoteFiles":[]}));
+        app.ok(json!({"command":"sync_record","results":[{
+            "relativePath":"replace.txt","action":"upload","success":true,"messageId":42,
+            "publicationProof":{"messageId":42,"documentId":9042,"storedSize":12}
+        }]}));
+        app.stop();
+        let old = telegram_file(41, Some("replace.txt"), "replace.txt", 12);
+        let original = telegram_file(42, Some("replace.txt"), "replace.txt", 12);
+        let mut app = Backend::start(&fixture.0);
+        let seeded = app.ok(json!({"command":"sync_cleanup_seed","pairId":pair,"oldFile":old,"newFile":original,"legacy":case=="legacy"}));
+        assert_eq!(seeded, true);
+        app.stop();
+        let mut remote = vec![old, original];
+        if case == "replaced" {
+            remote[1]["mediaId"] = json!(900_042);
+        }
+        if case == "missing" {
+            remote.pop();
+        }
+        if case == "old_changed" {
+            remote[0]["mediaId"] = json!(900_041);
+        }
+        let mut app = Backend::start(&fixture.0);
+        let result =
+            app.ok(json!({"command":"sync_cleanup_run","pairId":pair,"remoteFiles":remote}));
+        if case == "valid" {
+            assert_eq!(result["deleted"], json!([41]));
+            assert!(result["error"].is_null());
+        } else {
+            assert_eq!(result["deleted"], json!([]));
+            assert!(result["error"].as_str().unwrap().contains("preserved"));
+            assert!(
+                sync_states(&mut app, pair).contains(&("replace.txt".into(), "conflict".into()))
+            );
+        }
+        assert_eq!(
+            std::fs::read(folder.join("replace.txt")).unwrap(),
+            b"local source"
+        );
+        app.stop();
+    }
+}
+
+#[test]
 fn incremental_sync_scanning_reuses_recorded_hashes_and_still_sees_real_changes() {
     let fixture = Fixture::new();
     let folder = sync_folder(&fixture);
@@ -1294,9 +1783,9 @@ fn incremental_sync_scanning_reuses_recorded_hashes_and_still_sees_real_changes(
         telegram_file(53, Some("two.txt"), "two.txt", 19),
     ]);
     app.ok(json!({"command":"sync_record","results":[
-        {"relativePath":"one.txt","action":"upload","success":true,"messageId":51},
-        {"relativePath":"three.txt","action":"upload","success":true,"messageId":52},
-        {"relativePath":"two.txt","action":"upload","success":true,"messageId":53},
+        {"relativePath":"one.txt","action":"upload","success":true,"messageId":51,"publicationProof":{"messageId":51,"documentId":9051,"storedSize":19}},
+        {"relativePath":"three.txt","action":"upload","success":true,"messageId":52,"publicationProof":{"messageId":52,"documentId":9052,"storedSize":21}},
+        {"relativePath":"two.txt","action":"upload","success":true,"messageId":53,"publicationProof":{"messageId":53,"documentId":9053,"storedSize":19}},
     ],"uploadedFiles":remote}));
     app.stop();
 
@@ -1354,7 +1843,7 @@ fn incremental_sync_scanning_reuses_recorded_hashes_and_still_sees_real_changes(
     );
     assert!(planned(&plan).contains(&("fresh.txt".into(), "upload".into())));
     app.ok(json!({"command":"sync_record","results":[
-        {"relativePath":"fresh.txt","action":"upload","success":true,"messageId":54},
+        {"relativePath":"fresh.txt","action":"upload","success":true,"messageId":54,"publicationProof":{"messageId":54,"documentId":9054,"storedSize":12}},
     ],"uploadedFiles":[telegram_file(54, Some("fresh.txt"), "fresh.txt", 12)]}));
     let states = app.ok(json!({"command":"sync_state","pairId":pair}));
     let fresh = states
@@ -1390,7 +1879,10 @@ fn sync_refuses_a_mass_deletion_and_never_plans_from_it() {
     let results: Vec<Value> = names
         .iter()
         .enumerate()
-        .map(|(index, name)| json!({"relativePath":name,"action":"upload","success":true,"messageId":61 + index as i32}))
+        .map(|(index, name)| json!({
+            "relativePath":name,"action":"upload","success":true,"messageId":61 + index as i32,
+            "publicationProof":{"messageId":61 + index as i32,"documentId":9061 + index as i64,"storedSize":5}
+        }))
         .collect();
     app.ok(json!({"command":"sync_record","results":results,"uploadedFiles":remote}));
 
@@ -1516,6 +2008,100 @@ fn the_log_file_is_redacted_bounded_and_named_in_the_startup_failure_report() {
         previous > 0 && previous <= 1024 * 1024 + 4096,
         "previous log is {previous} bytes"
     );
+}
+
+#[test]
+fn app_log_replaces_a_preexisting_previous_file_on_two_consecutive_rollovers() {
+    const CAP: usize = 1024 * 1024;
+    let fixture = Fixture::new();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"log_start"}));
+    let dir = fixture.path("logs");
+    let current = dir.join(app_lib::app_log::LOG_FILE_NAME);
+    let previous = dir.join(app_lib::app_log::PREVIOUS_LOG_FILE_NAME);
+    std::fs::write(&previous, "retired generation").unwrap();
+
+    // Each batch crosses the cap once. Count actual redacted bytes on disk,
+    // including the first generation that the second rollover must replace.
+    let mut retired_bytes = 0;
+    let mut retained_lines = 0;
+    for generation in ["first", "second"] {
+        let message = format!("{generation} token=private-fixture {}", "📄".repeat(975));
+        app.ok(json!({"command":"log_emit","level":"warn","message":message,"repeat":300}));
+        let read_private = |path: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+            let contents = std::fs::read_to_string(path).unwrap();
+            assert!(!contents.is_empty() && contents.len() <= CAP);
+            assert!(!contents.contains("private-fixture"));
+            assert!(!contents.contains("retired generation"));
+            assert!(contents.contains(&format!("{generation} token=<redacted>")));
+            contents
+        };
+        let old = read_private(&previous);
+        let live = read_private(&current);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(old.len() + live.len() <= 2 * CAP);
+        assert_eq!(
+            old.lines().count() + live.lines().count(),
+            retained_lines + 300
+        );
+        retained_lines = live.lines().count();
+        retired_bytes += old.len();
+        if generation == "second" {
+            assert!(retired_bytes + live.len() > CAP * 22 / 10);
+        }
+    }
+    app.stop();
+}
+
+#[test]
+fn app_log_stops_at_a_blocked_rollover_and_recovers_on_restart() {
+    const CAP: u64 = 1024 * 1024;
+    let fixture = Fixture::new();
+    let dir = fixture.path("logs");
+    let current = dir.join(app_lib::app_log::LOG_FILE_NAME);
+    let previous = dir.join(app_lib::app_log::PREVIOUS_LOG_FILE_NAME);
+    std::fs::create_dir_all(&previous).unwrap();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"log_start"}));
+    app.ok(json!({"command":"log_emit","level":"warn","message":"retained entry"}));
+    app.stop();
+    let pad = |len| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&current)
+            .unwrap()
+            .set_len(len)
+            .unwrap()
+    };
+    pad(CAP - 1);
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"log_start"}));
+    app.ok(json!({"command":"log_emit","level":"warn","message":"cannot fit","repeat":2}));
+    app.stop();
+    assert_eq!(std::fs::metadata(&current).unwrap().len(), CAP - 1);
+
+    pad(CAP);
+    let mut app = Backend::start(&fixture.0);
+    app.failure(json!({"command":"log_start"}));
+    assert_eq!(std::fs::metadata(&current).unwrap().len(), CAP);
+    std::fs::remove_dir(&previous).unwrap();
+    std::fs::write(&previous, "old generation").unwrap();
+    app.ok(json!({"command":"log_start"}));
+    app.ok(json!({"command":"log_emit","level":"warn","message":"recovered"}));
+    app.stop();
+    assert_eq!(std::fs::metadata(&previous).unwrap().len(), CAP);
+    assert!(std::fs::read_to_string(&previous)
+        .unwrap()
+        .contains("retained entry"));
+    assert!(std::fs::read_to_string(&current)
+        .unwrap()
+        .contains("recovered"));
 }
 
 #[cfg(unix)]
@@ -1671,7 +2257,7 @@ fn connection_failures_retry_with_growing_waits_and_removed_transfers_expire() {
         .iter()
         .find(|job| job["id"] == "upload-3")
         .unwrap();
-    assert_eq!(flood["retryAt"], now + 42_000);
+    assert!((46_200..=50_400).contains(&(flood["retryAt"].as_i64().unwrap() - now)));
 
     // A removed job cannot be recreated by a late update, but its tombstone
     // does not live forever.
@@ -1938,7 +2524,18 @@ async fn rest_api_routes_authenticate_and_reach_their_own_handlers() {
             operations += 1;
         }
     }
-    assert_eq!(operations, 20, "the contract covers every route");
+    assert_eq!(operations, 21, "the contract covers every route");
+    let batch = client
+        .post(format!("{url}/api/v1/upload-batches"))
+        .header("X-API-Key", key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), 200);
+    assert_eq!(batch.headers()["cache-control"], "no-store");
+    let response = batch.json::<Value>().await.unwrap();
+    assert_eq!(response["token"].as_str().unwrap().len(), 64);
+    assert_eq!(response["expires_in_seconds"], 86_400);
     app.stop();
 }
 
@@ -2055,9 +2652,9 @@ fn raw_api_chunked_pipeline(address: &str, chunked_body: &[u8]) -> String {
     socket
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    socket.write_all(b"POST /api/v1/files/1/copy HTTP/1.1\r\nHost: localhost\r\nX-API-Key: parser-key\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+    write!(socket, "POST /api/v1/files/1/copy HTTP/1.1\r\nHost: {address}\r\nX-API-Key: parser-key\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
     socket.write_all(chunked_body).unwrap();
-    socket.write_all(b"GET /api/v1/files HTTP/1.1\r\nHost: localhost\r\nX-API-Key: parser-key\r\nConnection: close\r\n\r\n").unwrap();
+    write!(socket, "GET /api/v1/files HTTP/1.1\r\nHost: {address}\r\nX-API-Key: parser-key\r\nConnection: close\r\n\r\n").unwrap();
     let mut response = Vec::new();
     match socket.read_to_end(&mut response) {
         Ok(_) => {}
@@ -2343,6 +2940,89 @@ async fn rest_api_lists_search_and_reports_cover_the_whole_library_of_one_accoun
         assert_eq!(status, 503, "{path}");
         assert_eq!(body["error"]["code"], "NOT_CONNECTED", "{path}");
     }
+    app.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_mutations_refresh_rest_and_webdav_without_erasing_partial_history() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let row = |id: i32, name: &str| json!({"id":id,"name":name,"size":5,"created":"2026-10-01T00:00:00Z"});
+    let folders = json!([{"id":null,"name":"Saved Messages"}]);
+    let original = row(42, "original.txt");
+    app.ok(json!({"command":"api_seed_catalog","folders":folders,"files":[row(1,"earlier.txt"),original]}));
+    let key = "fixture-key";
+    let token = "b".repeat(64);
+    let api = app.ok(json!({"command":"start_api","key":key}));
+    let dav = app.ok(json!({"command":"start_webdav","token":token,"catalogFixture":true}));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let rest = || async {
+        let r = client
+            .get(format!(
+                "{}/api/v1/files?folder_id=home",
+                api["url"].as_str().unwrap()
+            ))
+            .header("X-API-Key", key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json::<Value>().await.unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let folder = format!(
+        "{}/dav/{token}/Saved%20Messages/",
+        dav["url"].as_str().unwrap()
+    );
+    let propfind = || async {
+        let r = client
+            .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &folder)
+            .header("depth", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 207);
+        let xml = r.text().await.unwrap();
+        assert!(
+            xml.contains("earlier.txt"),
+            "Partial listings must retain unrelated history"
+        );
+        xml
+    };
+    assert!(propfind().await.contains("original.txt"));
+    // Telegram's next bounded read omits an older message. Warm both caches
+    // before the first mutation. No reseed or refresh follows either command.
+    app.ok(json!({"command":"api_seed_catalog","mutable":true,"complete":false,"folders":folders,"files":[original]}));
+    assert_eq!(rest().await, ["original.txt"]);
+    assert!(propfind().await.contains("original.txt"));
+    app.ok(
+        json!({"command":"integration_file_mutation","id":42,"owner":"101","name":"renamed.txt"}),
+    );
+    let renamed = propfind().await;
+    assert_eq!(
+        (
+            rest().await,
+            renamed.contains("renamed.txt"),
+            renamed.contains("original.txt")
+        ),
+        (vec!["renamed.txt".to_string()], true, false)
+    );
+    app.ok(json!({"command":"integration_file_mutation","id":42,"owner":"101"}));
+    assert!(rest().await.is_empty());
+    let deleted = propfind().await;
+    assert!(!deleted.contains("renamed.txt") && !deleted.contains("original.txt"));
     app.stop();
 }
 
@@ -2719,8 +3399,10 @@ fn a_protected_upload_continues_its_envelope_and_folder_sync_places_it_by_its_st
         .unwrap();
     fixture.write("report.bin", synthetic_bytes(LARGE_UPLOAD_BYTES, 22));
     set_modified(&fixture.path("report.bin"), modified);
-    assert!(app.ok(upload(None, false))["startsOver"].is_string());
+    // A full-source mismatch rotates before reading any ciphertext,
+    // without a second attempt to discover a changed confirmed prefix.
     let renewed = app.ok(upload(None, true));
+    assert_ne!(renewed["fileId"], previous["fileId"]);
     assert_eq!(renewed["continuedEnvelope"], false);
     assert_eq!(renewed["resumedParts"], 0);
     assert_ne!(renewed["remoteName"], previous["remoteName"]);
@@ -3036,6 +3718,78 @@ async fn media_http_ranges_filenames_failures_and_account_revocation() {
         .unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), content.as_slice());
+    app.stop();
+}
+
+#[tokio::test]
+async fn tdenc2_hostile_lengths_and_extreme_http_ranges_fail_before_key_use() {
+    let fixture = Fixture::new();
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-support/crypto-vectors");
+    let original = std::fs::read(vectors.join("v3.9.8-envelope.tdenc")).unwrap();
+    fixture.write("protected.bin", &original);
+    fixture.write(
+        "crypto.vault",
+        std::fs::read(vectors.join("v3.9.8-vault.bin")).unwrap(),
+    );
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account", "owner":101}));
+    app.ok(
+        json!({"command":"vault_unlock", "passphrase":"public v3.9.8 vault fixture passphrase"}),
+    );
+    let started = app.ok(json!({"command":"start_media_fixture", "source":"protected.bin", "filename":"private.bin"}));
+    let url = format!(
+        "{}&protected=true&credential={}",
+        started["url"].as_str().unwrap(),
+        started["credential"].as_str().unwrap()
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let chunk = u32::from_le_bytes(original[30..34].try_into().unwrap());
+    for (length, code) in [
+        (u64::MAX - 10, "SizeOverflow"),
+        ((1u64 << 32) * u64::from(chunk), "SizeOverflow"),
+        // The plaintext fits; the authenticated records exceed the stored-object limit.
+        (1_999_999_900, "TelegramLimit"),
+    ] {
+        let mut hostile = original.clone();
+        hostile[42..50].copy_from_slice(&length.to_le_bytes());
+        fixture.write("protected.bin", hostile);
+        let response = client
+            .get(&url)
+            .header("Range", format!("bytes={}-{}", length - 10, length - 1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "claimed length {length}");
+        assert!(response.text().await.unwrap().contains(code));
+    }
+    fixture.write("protected.bin", original);
+    let response = client
+        .get(&url)
+        .header("Range", "bytes=18446744073709551615-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 416);
+    assert_eq!(response.headers()["content-range"], "bytes */1048593");
+    // The same listener and credential still serve authenticated historical records.
+    let response = client
+        .get(&url)
+        .header("Range", "bytes=1048574-1048577")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 206);
+    let expected = (1_048_574..=1_048_577)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        response.bytes().await.unwrap().as_ref(),
+        expected.as_slice()
+    );
     app.stop();
 }
 
@@ -6293,6 +7047,50 @@ async fn traffic_disconnected_http_waiters_do_not_leave_future_delay_for_a_new_t
     app.stop();
 }
 
+#[cfg(unix)]
+#[test]
+fn traffic_proxy_keeps_committed_credentials_when_directory_sync_is_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("proxy-credential", "old synthetic proxy secret");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"traffic_proxy_patch","host":"old.example"}));
+    // Search + write permit rename, but a non-privileged process cannot
+    // open the directory for fsync. Restore permissions before assertions.
+    let original = std::fs::metadata(&fixture.0).unwrap().permissions();
+    std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let directory_readable = std::fs::File::open(&fixture.0).is_ok();
+    let reply = app.request(json!({
+        "command":"traffic_proxy_patch","host":"new.example","password":"new synthetic proxy secret"
+    }));
+    std::fs::set_permissions(&fixture.0, original).unwrap();
+    if directory_readable {
+        eprintln!("Directory sync failure could not be forced with these privileges");
+    }
+    let saved: Value = serde_json::from_slice(&fixture.read("network_settings.json")).unwrap();
+    assert_eq!(saved["proxy"]["host"], "new.example");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_no_temporary_files(&fixture.0);
+    for restart in [false, true] {
+        if restart {
+            app.stop();
+            app = Backend::start(&fixture.0);
+        }
+        assert_eq!(
+            app.ok(json!({"command":"traffic_snapshot"}))["proxy"]["host"],
+            "new.example"
+        );
+        assert_eq!(
+            app.ok(
+                json!({"command":"traffic_proxy_matches","password":"new synthetic proxy secret"})
+            ),
+            true
+        );
+    }
+    app.stop();
+}
+
 #[test]
 fn traffic_proxy_save_failure_restores_the_old_credential_and_runtime_configuration() {
     let fixture = Fixture::new();
@@ -6444,10 +7242,10 @@ fn traffic_proxy_save_failure_restores_the_old_credential_and_runtime_configurat
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    socket.write_all(&[5, 1, 0]).unwrap();
+    socket.write_all(&[5, 1, 2]).unwrap();
     let mut response = [0; 2];
     std::io::Read::read_exact(&mut socket, &mut response).unwrap();
-    assert_eq!(response, [5, 0]);
+    assert_eq!(response, [5, 2]);
     drop(socket);
     std::fs::remove_dir(fixture.path("network_settings.json")).unwrap();
     std::fs::rename(
@@ -6461,6 +7259,278 @@ fn traffic_proxy_save_failure_restores_the_old_credential_and_runtime_configurat
         Value::Null
     );
     app.stop();
+}
+
+#[tokio::test]
+async fn traffic_http_bridge_requires_credentials_and_checks_targets_before_tunneling() {
+    use app_lib::vpn_optimizer::{NetworkConfig, NetworkConfigSnapshot, ProxyConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // Isolate the process-wide logger and enable debug output only in this journey.
+    const CHILD: &str = "TD_NATIVE_PROXY_JOURNEY";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = Fixture::new();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "traffic_http_bridge_requires_credentials_and_checks_targets_before_tunneling",
+            ])
+            .env(CHILD, &fixture.0)
+            .env("TELEGRAM_DRIVE_LOG_LEVEL", "debug")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    async fn exchange(socket: &mut TcpStream, frame: &[u8]) -> [u8; 2] {
+        socket.write_all(frame).await.unwrap();
+        let mut reply = [0; 2];
+        socket.read_exact(&mut reply).await.unwrap();
+        reply
+    }
+
+    async fn authenticate(port: u16, user: &str, password: &str, expected: u8) -> TcpStream {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(exchange(&mut socket, &[5, 2, 0, 2]).await, [5, 2]);
+        let mut frame = vec![1, user.len() as u8];
+        frame.extend(user.as_bytes());
+        frame.push(password.len() as u8);
+        frame.extend(password.as_bytes());
+        assert_eq!(exchange(&mut socket, &frame).await, [1, expected]);
+        socket
+    }
+
+    fn domain(host: &str, port: u16) -> Vec<u8> {
+        let mut request = vec![5, 1, 0, 3, host.len() as u8];
+        request.extend(host.as_bytes());
+        request.extend(port.to_be_bytes());
+        request
+    }
+
+    let journey = async {
+        let fixture = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert!(fixture.join(".native-e2e-fixture").is_file());
+        app_lib::app_log::init();
+        let log_path = app_lib::app_log::attach_file(&fixture).unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_password = "synthetic-tunnel-password";
+        let network = NetworkConfig::new_with_config(NetworkConfigSnapshot {
+            proxy: ProxyConfig {
+                enabled: true,
+                proxy_type: "http".into(),
+                host: "127.0.0.1".into(),
+                port: upstream.local_addr().unwrap().port(),
+                username: "fixture".into(),
+                password: upstream_password.into(),
+            },
+            vpn: Default::default(),
+        });
+        network.start_http_bridge().unwrap();
+        let url = reqwest::Url::parse(&network.effective_proxy_url().unwrap()).unwrap();
+        assert_eq!(url.scheme(), "socks5");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        let port = url.port().unwrap();
+        let mut no_auth = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(exchange(&mut no_auth, &[5, 1, 0]).await, [5, 255]);
+        assert_eq!(no_auth.read(&mut [0]).await.unwrap(), 0);
+
+        let user = url.username();
+        let password = url.password().unwrap();
+        for (text, len) in [(user, 32), (password, 64)] {
+            assert_eq!(text.len(), len);
+            assert!(text.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        let mut wrong = authenticate(port, user, "incorrect", 1).await;
+        assert_eq!(wrong.read(&mut [0]).await.unwrap(), 0);
+        authenticate(port, "incorrect", password, 1).await;
+
+        for (host, target_port) in [
+            ("example.com\r\nX-Injected: 1", 443),
+            ("white space", 443),
+            ("user@host", 443),
+            ("host:443", 443),
+            ("host/path", 443),
+            ("", 443),
+            (&"a".repeat(254), 443),
+            ("example.com", 0),
+        ] {
+            let mut socket = authenticate(port, user, password, 0).await;
+            let reply = exchange(&mut socket, &domain(host, target_port)).await;
+            assert_eq!(reply[0], 5);
+            assert_ne!(reply[1], 0);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                .await
+                .is_err()
+        );
+
+        use base64::{prelude::BASE64_STANDARD, Engine};
+        let basic = BASE64_STANDARD.encode(format!("fixture:{upstream_password}"));
+        let mut socket = authenticate(port, user, password, 0).await;
+        socket.write_all(&domain("example.com", 443)).await.unwrap();
+        let (mut proxy, _) = upstream.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 4096);
+            request.push(proxy.read_u8().await.unwrap());
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(
+            request.starts_with("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n")
+        );
+        assert!(request.contains(&format!("Proxy-Authorization: Basic {basic}\r\n")));
+        assert!(!request.contains(user) && !request.contains(password));
+        proxy
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0; 10];
+        socket.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[..2], [5, 0]);
+        socket.write_u8(12).await.unwrap();
+        assert_eq!(proxy.read_u8().await.unwrap(), 12);
+        proxy.write_u8(34).await.unwrap();
+        assert_eq!(socket.read_u8().await.unwrap(), 34);
+
+        network.start_http_bridge().unwrap();
+        let fresh = reqwest::Url::parse(&network.effective_proxy_url().unwrap()).unwrap();
+        assert!(fresh.username() != user && fresh.password() != Some(password));
+        authenticate(fresh.port().unwrap(), user, password, 1).await;
+        let logs = std::fs::read_to_string(log_path).unwrap();
+        assert!(logs.contains("SOCKS5 bridge listening"));
+        for secret in [
+            user,
+            password,
+            fresh.username(),
+            fresh.password().unwrap(),
+            upstream_password,
+            &basic,
+        ] {
+            assert!(!logs.contains(secret));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), journey)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn traffic_https_bridge_authenticates_only_to_a_trusted_proxy() {
+    use app_lib::socks5_bridge::{start_bridge, start_https_fixture};
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Generate a one-day loopback identity in private test storage. Only the
+    // second listener trusts it. The production root store must reject it.
+    let fixture = Fixture::new();
+    fixture.write(
+        "tls.cnf",
+        concat!(
+            "[req]\ndistinguished_name=subject\nx509_extensions=server\nprompt=no\n",
+            "[subject]\nCN=localhost\n[server]\nsubjectAltName=IP:127.0.0.1\n",
+            "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n"
+        ),
+    );
+    let openssl = if cfg!(windows) && Command::new("openssl").arg("version").output().is_err() {
+        let git = Command::new("git").arg("--exec-path").output().unwrap();
+        assert!(git.status.success());
+        PathBuf::from(String::from_utf8(git.stdout).unwrap().trim())
+            .join("../../../usr/bin/openssl.exe")
+    } else {
+        PathBuf::from("openssl")
+    };
+    let generated = Command::new(openssl)
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-config",
+        ])
+        .arg(fixture.path("tls.cnf"))
+        .arg("-keyout")
+        .arg(fixture.path("tls.key"))
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    let cert = CertificateDer::from_pem_slice(&generated.stdout).unwrap();
+    let key =
+        PrivateKeyDer::from_pem_slice(&zeroize::Zeroizing::new(fixture.read("tls.key"))).unwrap();
+    std::fs::remove_file(fixture.path("tls.key")).unwrap();
+    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.clone()], key)
+    .unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for trusted in [false, true] {
+        let (credentials, task) = if trusted {
+            start_https_fixture(port, "fixture".into(), "synthetic".into(), cert.clone())
+        } else {
+            start_bridge(
+                "127.0.0.1".into(),
+                port,
+                "https".into(),
+                "fixture".into(),
+                "synthetic".into(),
+            )
+        }
+        .unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(
+                reqwest::Proxy::all(format!(
+                    "socks5://{}:{}@127.0.0.1:{}",
+                    credentials.username, credentials.password, credentials.port
+                ))
+                .unwrap(),
+            )
+            .build()
+            .unwrap();
+        let mock = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let handshake = tls.accept(socket).await;
+            if !trusted {
+                assert!(handshake.is_err());
+                return;
+            }
+            let mut stream = handshake.unwrap();
+            for (expected, reply) in [
+                (
+                    "CONNECT 127.0.0.1:80 HTTP/1.1",
+                    "HTTP/1.1 200 Connection established\r\n\r\n",
+                ),
+                ("GET /probe HTTP/1.1", "HTTP/1.1 204 No Content\r\n\r\n"),
+            ] {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    assert!(bytes.len() < 4096);
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(bytes).unwrap();
+                assert!(headers.starts_with(expected));
+                let is_connect = expected.starts_with("CONNECT ");
+                assert_eq!(headers.contains("Proxy-Authorization: Basic "), is_connect);
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (response, ()) = tokio::join!(client.get("http://127.0.0.1/probe").send(), mock);
+            if trusted {
+                assert_eq!(response.unwrap().status(), 204);
+            } else {
+                assert!(response.is_err());
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+    }
 }
 
 #[test]
@@ -7337,6 +8407,24 @@ fn release_targeted_peer_resolution_keeps_cache_readable_during_dialog_discovery
     app.stop();
 }
 
+#[cfg(windows)]
+fn assert_retained_session_refuses_replacement(fixture: &Fixture, app: &mut Backend) {
+    let path = fixture.path("telegram.session");
+    let session_before = std::fs::read(&path).unwrap();
+    let refusal = app.failure(json!({"command":"seed_account","owner":202}));
+    // MoveFileExW can report either access denied or a sharing violation
+    // for a destination whose SQLite handle is still open.
+    assert!(
+        refusal.ends_with("(os error 5)") || refusal.ends_with("(os error 32)"),
+        "Expected retained-session replacement to be refused, got {refusal}"
+    );
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        session_before,
+        "A refused replacement must preserve the original session bytes"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_session_release_keeps_http_alive_and_fences_account_replacement() {
     let fixture = Fixture::new();
@@ -7373,9 +8461,7 @@ async fn retained_session_release_keeps_http_alive_and_fences_account_replacemen
     app.ok(json!({"command":"capture_account","owner":"101"}));
     #[cfg(windows)]
     {
-        assert!(app
-            .failure(json!({"command":"seed_account","owner":202}))
-            .contains("os error 32"));
+        assert_retained_session_refuses_replacement(&fixture, &mut app);
         assert_eq!(app.ok(json!({"command":"validate_account"})), true);
     }
     assert_eq!(app.ok(json!({"command":"release_retained_sessions"})), 1);
@@ -7606,10 +8692,15 @@ async fn webdav_inflight_folder_listing_cannot_publish_into_a_replacement_collec
     let old_url = url.clone();
     let pending = tokio::spawn(async move { dav_propfind(&old_client, &old_url).await });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !fixture.path("webdav-publish-entered").exists() {
+    let marker = fixture.path("webdav-publish-entered");
+    loop {
+        let observed = std::fs::read_to_string(&marker);
+        if observed.as_deref().is_ok_and(|value| value == "10") {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "the original folder listing never reached publication"
+            "the original folder listing never reached publication (last marker {observed:?})"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -7758,14 +8849,14 @@ async fn release_partial_catalog_serves_rest_and_dav_without_pruning_known_older
     {
         // Windows refuses replacing a database held by the disconnected runner.
         // Keep the HTTP server alive while explicitly closing that fixture session.
-        assert!(app
-            .failure(json!({"command":"seed_account","owner":202}))
-            .contains("os error 32"));
+        assert_retained_session_refuses_replacement(&fixture, &mut app);
         assert_eq!(app.ok(json!({"command":"validate_account"})), true);
         assert_eq!(app.ok(json!({"command":"release_retained_sessions"})), 1);
     }
     app.ok(json!({"command":"seed_account","owner":202}));
-    app.failure(json!({"command":"validate_account"}));
+    assert!(app
+        .failure(json!({"command":"validate_account"}))
+        .contains("ACCOUNT_CHANGED"));
     let switched = client
         .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
         .header("depth", "1")
@@ -8414,6 +9505,52 @@ fn encryption_beta_file_passphrase_upload_resumes_and_decrypts_without_a_vault()
         }
     ));
     assert_eq!(fixture.read("opened.bin"), source);
+    app.stop();
+}
+
+#[test]
+fn tdenc2_recovery_emits_unlock_only_after_commit_and_never_revives_revoked_prompts() {
+    let fixture = Fixture::new();
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-support/crypto-vectors");
+    for (source, target) in [
+        ("v3.9.8-vault.bin", "crypto.vault"),
+        ("v3.9.8-recovery.bin", "recovery.bundle"),
+        ("v3.9.8-envelope.tdenc", "document.tdenc"),
+    ] {
+        fixture.write(target, std::fs::read(vectors.join(source)).unwrap());
+    }
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"vault_unlock","passphrase":"public v3.9.8 vault fixture passphrase"}));
+    let token = app.ok(json!({"command":"vault_stage_and_lock"}));
+    let read = json!({"command":"read_envelope","source":"document.tdenc","destination":"revoked.bin","promptToken":token});
+    assert!(app.failure(read.clone()).contains("KeyRequired"));
+    let before = fixture.read("crypto.vault");
+    let pass = "public v3.9.8 recovery fixture passphrase";
+    let import = |password: &str, revoke: bool| json!({"command":"vault_import_command","passphrase":password,"vaultPassphrase":"replacement vault fixture passphrase","revoke":revoke});
+    for request in [
+        import("wrong recovery passphrase", false),
+        import(pass, true),
+    ] {
+        let reply = app.ok(request.clone());
+        assert!(reply["error"].is_string());
+        if request["revoke"] == true {
+            assert!(reply["error"].as_str().unwrap().contains("VAULT_CHANGED"));
+        }
+        assert_eq!(reply["locked"], true);
+        assert_eq!(reply["events"], json!([]));
+        assert_eq!(fixture.read("crypto.vault"), before);
+    }
+    let reply = app.ok(import(pass, false));
+    assert_eq!(reply["error"], Value::Null);
+    assert_eq!(reply["locked"], false);
+    assert_eq!(reply["events"], json!(["recovery_import"]));
+    assert!(app.failure(read).contains("KeyRequired"));
+    assert!(!fixture.path("revoked.bin").exists());
+    app.ok(
+        json!({"command":"read_envelope","source":"document.tdenc","destination":"recovered.bin"}),
+    );
+    let expected: Vec<u8> = (0..1_048_593).map(|i| (i % 251) as u8).collect();
+    assert_eq!(fixture.read("recovered.bin"), expected);
     app.stop();
 }
 
@@ -11768,6 +12905,11 @@ fn verify_ordered_upload_dispatch() {
 }
 
 #[test]
+fn crash_after_upload_accounting_before_checkpoint_does_not_double_charge() {
+    upload_order::verify_interrupted_finalization();
+}
+
+#[test]
 fn retry_failed_uploads_preserves_other_states_account_scope_and_durable_inputs() {
     verify_missing_settings_store_recovery();
     verify_ordered_upload_dispatch();
@@ -12181,4 +13323,244 @@ fn folder_sync_full_waiting_preserves_pending_remote_cleanup_journal() {
 #[test]
 fn folder_sync_incremental_waiting_preserves_pending_remote_cleanup_journal() {
     folder_sync_waiting_preserves_pending_remote_cleanup_journal_journey("incremental");
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_upload_and_queue_reject_invalid_transfer_ids_before_other_work() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write(".video-upload-fixture", b"");
+    std::fs::create_dir(fixture.path("video-upload-scratch")).unwrap();
+    fixture.write("video-upload-scratch/escape.tmp", b"untouched");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let long = "x".repeat(65);
+    for id in [
+        "../../escape",
+        "foo/bar",
+        "foo\\bar",
+        "..",
+        "",
+        "a\0b",
+        "é",
+        &long,
+    ] {
+        for command in ["integration_remote_url", "integration_enqueue_url"] {
+            assert!(app
+                .failure(json!({"command":command,"id":id}))
+                .contains("INVALID_TRANSFER_ID"));
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let queued = app.ok(json!({"command":"integration_enqueue_url","id":id}));
+    assert_eq!(queued["jobs"][0]["id"], id);
+    let staging = app.ok(json!({"command":"staging_root","parent":"video-upload-scratch"}));
+    let root = fixture
+        .path("video-upload-scratch")
+        .join(staging["name"].as_str().unwrap());
+    for name in [
+        format!("tg_drive_{id}.tmp"),
+        format!("tg_drive_encrypted_{id}"),
+    ] {
+        let expected = root.join(name);
+        assert!(queued["paths"].as_array().unwrap().iter().any(|path| {
+            let actual = Path::new(path.as_str().unwrap());
+            actual.file_name() == expected.file_name()
+                && actual.parent().unwrap().canonicalize().unwrap() == root.canonicalize().unwrap()
+        }));
+    }
+    assert_eq!(
+        fixture.read("video-upload-scratch/escape.tmp"),
+        b"untouched"
+    );
+    app.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn video_metadata_reads_plain_media_but_never_downloads_marked_ciphertext() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let plain = app.ok(json!({
+        "command":"integration_video_metadata", "name":"clip.mp4", "caption":"", "plain":true
+    }));
+    assert!(plain["error"].is_null(), "{plain}");
+    assert!(plain["downloaded"].as_u64().unwrap() > 0);
+    assert_eq!(plain["metadata"]["duration_secs"], 2.0);
+    assert_eq!(plain["metadata"]["track_count"], 1);
+    assert_eq!(plain["metadata"]["has_audio"], false);
+    // Same message ID and a video MIME type. Either marker must prevent
+    // reads, even without a cached envelope and before any header probe.
+    for (name, caption) in [("clip.mp4", "TDENC2"), ("clip.mp4.TDENC", "")] {
+        let result = app.ok(json!({
+            "command":"integration_video_metadata", "name":name, "caption":caption
+        }));
+        assert_eq!(result["downloaded"], 0, "{result}");
+        assert_eq!(result["error"], "ENCRYPTED_PREVIEW_UNAVAILABLE");
+        assert!(result["metadata"].is_null());
+    }
+    app.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_bounds_encrypted_listing_never_downloads_ciphertext() {
+    // Only the Telegram message and transport are simulated. Use a fresh
+    // profile, a real account guard, and the public TDENC2 vector as payload.
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write(".video-upload-fixture", b"");
+    std::fs::create_dir(fixture.path("video-upload-scratch")).unwrap();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    for (name, caption) in [("secret.zip", "TDENC2"), ("secret.zip.TDENC", "")] {
+        let result = app.ok(json!({
+            "command":"integration_archive_list", "name":name, "caption":caption
+        }));
+        assert_eq!(result["downloaded"], 0, "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("ENCRYPTED_PREVIEW_UNAVAILABLE"),
+            "{result}"
+        );
+    }
+    app.stop();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plaintext_uploads_deduplicate_only_verified_live_documents_of_the_active_account() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write("a.bin", b"abc");
+    fixture.write("b.bin", b"abc");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let action = |action: &str| json!({"command":"integration_content_upload","owner":"101","action":action});
+    let upload = |name: &str, mode: &str| json!({"command":"integration_content_upload","owner":"101","action":"upload","name":name,"mode":mode});
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let first = app.ok(upload("a.bin", "off"));
+    assert_eq!(first["sent"], 3);
+    assert_eq!(app.ok(action("records"))["saved:1"]["sha256"], hash);
+    let before = app.ok(json!({"command":"bandwidth_read"}))["up_bytes"].clone();
+    assert_eq!(before, 3);
+    let skipped = app.ok(upload("b.bin", "skip"));
+    assert_eq!(skipped["id"], first["id"]);
+    assert_eq!(skipped["sent"], 0);
+    assert_eq!(skipped["copies"], 0);
+    assert!(skipped["lookups"].as_u64().unwrap() > 0);
+    let copy = app.ok(upload("b.bin", "instant_copy"));
+    assert_eq!(copy["sent"], 0);
+    assert_eq!(copy["copies"], 1);
+    assert_eq!(copy["id"], "2");
+    assert_eq!(
+        app.ok(json!({"command":"bandwidth_read"}))["up_bytes"],
+        before
+    );
+    let summary = app.ok(action("inspect"));
+    assert_eq!(summary["duplicate_groups"], 1);
+    let matches = summary["files"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["name"], "a.bin");
+    assert_eq!(matches[1]["name"], "b.bin");
+    for file in matches {
+        assert_eq!(file["match_kind"], "exact_hash");
+    }
+
+    let key = "fixture-dedup";
+    let api = app.ok(json!({"command":"start_api","integrationProfile":true,"key":key}));
+    let url = format!("{}/api/v1/storage/duplicates", api["url"].as_str().unwrap());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let response = client
+        .get(url)
+        .header("X-API-Key", key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let groups = response.json::<Value>().await.unwrap();
+    assert_eq!(groups[0]["match_kind"], "exact_hash");
+    assert_eq!(groups[0]["content_sha256"], hash);
+    assert_eq!(groups[0]["files"].as_array().unwrap().len(), 2);
+    let mut delete = action("delete");
+    delete["id"] = json!(1);
+    app.ok(delete);
+    let hashes = app.ok(action("records"));
+    assert!(hashes["saved:1"].is_null());
+    assert_eq!(hashes["saved:2"]["sha256"], hash);
+    // Same message ID and size, but Telegram replaced its media. Never reuse it.
+    let mut replace = action("replace");
+    replace["id"] = json!(2);
+    app.ok(replace.clone());
+    let fresh = app.ok(upload("a.bin", "skip"));
+    assert_eq!(fresh["sent"], 3);
+    assert_eq!(fresh["copies"], 0);
+    assert!(app.ok(action("records"))["saved:2"].is_null());
+    // A vanished message is also a miss, not a successful skip.
+    replace["id"] = json!(3);
+    replace["deleted"] = json!(true);
+    app.ok(replace);
+    assert_eq!(app.ok(upload("a.bin", "skip"))["sent"], 3);
+    assert!(app.ok(action("records"))["saved:3"].is_null());
+
+    let mut protected = upload("b.bin", "instant_copy");
+    protected["protected"] = json!(true);
+    let encrypted = app.ok(protected);
+    assert!(encrypted["sent"].as_u64().unwrap() > 3);
+    assert_eq!(encrypted["copies"], 0);
+    assert!(app.ok(action("records"))["saved:5"].is_null());
+    // The same bytes under another session must cross the transport again.
+    app.ok(json!({"command":"seed_account","owner":202,"integrationProfile":true}));
+    let mut other = upload("a.bin", "instant_copy");
+    other["owner"] = json!("202");
+    let new_account = app.ok(other);
+    assert_eq!(new_account["sent"], 3);
+    assert_eq!(new_account["copies"], 0);
+    assert_eq!(new_account["id"], "1");
+    assert!(app.failure(action("records")).contains("ACCOUNT_CHANGED"));
+    app.ok(json!({"command":"seed_account","owner":101,"integrationProfile":true}));
+    let hashes = app.ok(action("records"));
+    assert!(hashes["saved:1"].is_null());
+    assert_eq!(hashes["saved:4"]["sha256"], hash);
+    app.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn plaintext_uploads_never_skip_a_file_scheduled_for_removal() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write("keep.bin", b"keep");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let action = |action: &str| {
+        json!({
+            "command":"integration_content_upload","owner":"101","action":action,
+            "name":"keep.bin","mode":"skip","key":"saved:1"
+        })
+    };
+    assert_eq!(app.ok(action("upload"))["id"], "1");
+    app.ok(action("inspect"));
+    let scheduled = app.ok(action("schedule"));
+    assert_eq!(scheduled[0]["scheduled"], true, "{scheduled}");
+    let upload = app.ok(action("upload"));
+    assert_eq!(upload["sent"], 4, "{upload}");
+    assert_eq!(upload["id"], "2");
+    assert_eq!(app.ok(action("restore"))["status"], "restored");
+    assert_eq!(app.ok(action("inspect"))["duplicate_groups"], 1);
+    app.stop();
 }

@@ -7,6 +7,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
 };
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const CHUNK_AAD_DOMAIN: &[u8] = b"telegram-drive:tdenc2:chunk";
 const FINAL_AAD_DOMAIN: &[u8] = b"telegram-drive:tdenc2:final";
@@ -16,9 +17,10 @@ const FINAL_AAD_DOMAIN: &[u8] = b"telegram-drive:tdenc2:final";
 pub struct DecryptReader {
     header: EnvelopeHeader,
     content_key: SecretKey,
-    metadata_plaintext: Vec<u8>,
+    metadata_plaintext: Zeroizing<Vec<u8>>,
     plaintext_position: u64,
     chunk_index: u32,
+    chunk_count: u32,
     plaintext_hasher: Sha256,
     final_record_verified: bool,
     buffer: Vec<u8>,
@@ -30,6 +32,7 @@ impl DecryptReader {
         let metadata_plaintext = header.verify_and_decrypt_metadata(&dek)?;
         let content_key = kdf::derive_domain_key_32(dek.expose(), kdf::domains::CONTENT_ENC)?;
         Ok(Self {
+            chunk_count: header.core.chunk_count()?,
             header,
             content_key,
             metadata_plaintext,
@@ -56,8 +59,12 @@ impl DecryptReader {
     /// Authenticate and decrypt one independently addressed data record. This
     /// powers seekable media without persisting plaintext or replaying every
     /// preceding record. The authenticated header fixes the chunk layout.
-    pub fn decrypt_chunk_at(&self, chunk_index: u32, ciphertext: &[u8]) -> CryptoResult<Vec<u8>> {
-        if chunk_index >= self.header.core.chunk_count() {
+    pub fn decrypt_chunk_at(
+        &self,
+        chunk_index: u32,
+        ciphertext: &[u8],
+    ) -> CryptoResult<Zeroizing<Vec<u8>>> {
+        if chunk_index >= self.chunk_count {
             return Err(CryptoError::header_invalid("Chunk index out of range"));
         }
         let plaintext_offset = u64::from(chunk_index) * u64::from(self.header.core.chunk_size);
@@ -84,6 +91,7 @@ impl DecryptReader {
                     ),
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::auth_failed())?;
         if plaintext.len() != plaintext_length {
             return Err(CryptoError::auth_failed());
@@ -121,7 +129,7 @@ impl DecryptReader {
         aad.extend_from_slice(&policy::FORMAT_VERSION.to_le_bytes());
         aad.extend_from_slice(&self.header.core.file_uuid);
         aad.extend_from_slice(&self.header.core.header_authenticator);
-        aad.extend_from_slice(&self.header.core.chunk_count().to_le_bytes());
+        aad.extend_from_slice(&self.chunk_count.to_le_bytes());
         aad.extend_from_slice(&self.header.core.total_plaintext_length.to_le_bytes());
         aad
     }
@@ -139,7 +147,7 @@ impl DecryptReader {
         &mut self,
         ciphertext: &[u8],
         plaintext_length: usize,
-    ) -> CryptoResult<Vec<u8>> {
+    ) -> CryptoResult<Zeroizing<Vec<u8>>> {
         let cipher = XChaCha20Poly1305::new_from_slice(self.content_key.expose())
             .map_err(|_| CryptoError::internal("Invalid content key"))?;
         let plaintext = cipher
@@ -154,6 +162,7 @@ impl DecryptReader {
                     ),
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::auth_failed())?;
         if plaintext.len() != plaintext_length {
             return Err(CryptoError::auth_failed());
@@ -175,6 +184,7 @@ impl DecryptReader {
                     aad: &self.final_aad(),
                 },
             )
+            .map(Zeroizing::new)
             .map_err(|_| CryptoError::auth_failed())?;
         if plaintext.len() != policy::FINAL_RECORD_PLAINTEXT_SIZE {
             return Err(CryptoError::auth_failed());
@@ -189,7 +199,7 @@ impl DecryptReader {
                 .try_into()
                 .map_err(|_| CryptoError::auth_failed())?,
         );
-        if recorded_chunk_count != self.header.core.chunk_count()
+        if recorded_chunk_count != self.chunk_count
             || recorded_length != self.header.core.total_plaintext_length
             || self.chunk_index != recorded_chunk_count
             || self.plaintext_position != recorded_length
@@ -207,19 +217,20 @@ impl DecryptReader {
 
     /// Feed a sequential fragment of the ciphertext body and return only fully
     /// authenticated plaintext records.
-    pub fn feed(&mut self, ciphertext_body: &[u8]) -> CryptoResult<Vec<u8>> {
+    pub fn feed(&mut self, ciphertext_body: &[u8]) -> CryptoResult<Zeroizing<Vec<u8>>> {
         if self.final_record_verified {
             if ciphertext_body.is_empty() {
-                return Ok(Vec::new());
+                return Ok(Zeroizing::new(Vec::new()));
             }
             return Err(CryptoError::header_invalid(
                 "Trailing bytes after final record",
             ));
         }
         self.buffer.extend_from_slice(ciphertext_body);
-        let mut plaintext_output = Vec::new();
+        let available = self.buffer.len();
+        let mut plaintext_output = Zeroizing::new(Vec::new());
 
-        while self.chunk_index < self.header.core.chunk_count() {
+        while self.chunk_index < self.chunk_count {
             let plaintext_length = self.next_plaintext_length();
             let ciphertext_length = plaintext_length
                 .checked_add(policy::AEAD_TAG_LENGTH)
@@ -229,7 +240,19 @@ impl DecryptReader {
             }
             let record: Vec<u8> = self.buffer.drain(..ciphertext_length).collect();
             let plaintext = self.decrypt_next_chunk(&record, plaintext_length)?;
-            plaintext_output.extend_from_slice(&plaintext);
+            // Reuse the AEAD allocation for the usual one-record read.
+            // When several records arrive together, do not let Vec grow
+            // by freeing an uncleared allocation that held plaintext.
+            if plaintext_output.is_empty() {
+                plaintext_output = plaintext;
+            } else {
+                if plaintext_output.capacity() < available {
+                    let mut combined = Zeroizing::new(Vec::with_capacity(available));
+                    combined.extend_from_slice(&plaintext_output);
+                    plaintext_output = combined;
+                }
+                plaintext_output.extend_from_slice(&plaintext);
+            }
         }
 
         if self.buffer.len() >= policy::FINAL_RECORD_CIPHERTEXT_SIZE {

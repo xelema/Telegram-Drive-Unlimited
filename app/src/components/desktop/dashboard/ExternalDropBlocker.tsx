@@ -86,6 +86,13 @@ export function ExternalDropBlocker({
             };
         }
 
+        // Native events arrive outside React's event system. Retire the
+        // destination before returning to the webview or opening a picker.
+        const clearNativeDrop = () => flushSync(() => {
+            setIsDragging(false);
+            setDetectedCount(0);
+        });
+
         let disposed = false;
         let unlisten: (() => void) | undefined;
 
@@ -100,16 +107,10 @@ export function ExternalDropBlocker({
                 case 'over':
                     break;
                 case 'leave':
-                    // Native events arrive outside React, so a plain update waits
-                    // for a scheduler task and can outlive the next frame.
-                    flushSync(() => {
-                        setIsDragging(false);
-                        setDetectedCount(0);
-                    });
+                    clearNativeDrop();
                     break;
                 case 'drop': {
-                    setIsDragging(false);
-                    setDetectedCount(0);
+                    clearNativeDrop();
                     const paths = event.payload.paths.filter(path => path.trim().length > 0);
                     if (paths.length === 0) return;
 

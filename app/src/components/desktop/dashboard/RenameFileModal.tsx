@@ -1,3 +1,4 @@
+import { sanitizeDisplayName } from '../../../utils/displayName';
 import { useState, useRef, useEffect, useId } from 'react';
 import { Pencil, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -5,11 +6,12 @@ import { useModalFocus } from '../../../hooks/useModalFocus';
 
 interface RenameFileModalProps {
     fileName: string;
+    localOnly?: boolean;
     onRename: (newName: string) => Promise<void>;
     onClose: () => void;
 }
 
-export function RenameFileModal({ fileName, onRename, onClose }: RenameFileModalProps) {
+export function RenameFileModal({ fileName, localOnly, onRename, onClose }: RenameFileModalProps) {
     const [name, setName] = useState(fileName);
     const [isSubmitting, setIsSubmitting] = useState(false);
     const inputRef = useRef<HTMLInputElement>(null);
@@ -78,11 +80,13 @@ export function RenameFileModal({ fileName, onRename, onClose }: RenameFileModal
                 </div>
 
                 <div className="p-4 space-y-3">
+                    {localOnly && <p id={titleId + '-scope'} className="text-sm text-telegram-subtext">{t('files.local_alias')}</p>}
                     <input
+                        aria-describedby={localOnly ? titleId + '-scope' : undefined}
                         ref={inputRef}
                         type="text"
                         aria-label={t('files.file_name')}
-                        value={name}
+                        dir="auto" value={sanitizeDisplayName(name)}
                         onChange={e => setName(e.target.value)}
                         onKeyDown={handleKeyDown}
                         maxLength={200}

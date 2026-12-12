@@ -6,9 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::io::Write;
 use std::sync::RwLock;
-use tauri::Manager;
 
 /// Proxy configuration received from the frontend
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -138,7 +136,7 @@ impl ProxySecretStore for OsProxySecretStore {
 }
 
 struct HttpProxyBridge {
-    port: u16,
+    credentials: crate::socks5_bridge::BridgeCredentials,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -156,14 +154,14 @@ impl HttpProxyBridge {
         {
             return Ok(None);
         }
-        let (port, task) = crate::socks5_bridge::start_bridge(
+        let (credentials, task) = crate::socks5_bridge::start_bridge(
             proxy.host.clone(),
             proxy.port,
             proxy.proxy_type.clone(),
             proxy.username.clone(),
             proxy.password.clone(),
         )?;
-        Ok(Some(Self { port, task }))
+        Ok(Some(Self { credentials, task }))
     }
 }
 
@@ -315,7 +313,12 @@ impl NetworkConfig {
         patch: impl FnOnce(&mut NetworkConfigSnapshot) -> Result<(), String>,
         update: ProxyCredentialUpdate,
     ) -> Result<(), String> {
-        self.update_credentials_at(&settings_path(app)?, patch, update, &OsProxySecretStore)
+        self.update_credentials_at(
+            &crate::app_paths::app_data_file(app, SETTINGS_FILE)?,
+            patch,
+            update,
+            &OsProxySecretStore,
+        )
     }
 
     pub fn update(
@@ -323,18 +326,18 @@ impl NetworkConfig {
         app: &tauri::AppHandle,
         patch: impl FnOnce(&mut NetworkConfigSnapshot) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.update_at(&settings_path(app)?, patch)
+        self.update_at(&crate::app_paths::app_data_file(app, SETTINGS_FILE)?, patch)
     }
 
     pub fn snapshot(&self) -> NetworkConfigSnapshot {
         NetworkConfigSnapshot {
-            proxy: self.proxy.read().unwrap().clone(),
-            vpn: self.vpn.read().unwrap().clone(),
+            proxy: self.proxy.read().unwrap_or_else(|e| e.into_inner()).clone(),
+            vpn: self.vpn.read().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
     pub fn effective_proxy_url(&self) -> Option<String> {
-        let proxy = self.proxy.read().unwrap();
+        let proxy = self.proxy.read().unwrap_or_else(|e| e.into_inner());
         if !proxy.enabled || proxy.host.is_empty() {
             return None;
         }
@@ -350,10 +353,14 @@ impl NetworkConfig {
                 Some(format!("socks5://{}:{}", proxy.host, proxy.port))
             }
         } else if proxy.proxy_type == "http" || proxy.proxy_type == "https" {
-            let guard = self.bridge_handle.lock().unwrap();
-            guard
-                .as_ref()
-                .map(|bridge| format!("socks5://127.0.0.1:{}", bridge.port))
+            let guard = self.bridge_handle.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|bridge| {
+                let auth = &bridge.credentials;
+                format!(
+                    "socks5://{}:{}@127.0.0.1:{}",
+                    auth.username, auth.password, auth.port
+                )
+            })
         } else {
             None
         }
@@ -379,14 +386,17 @@ impl NetworkConfig {
     }
 
     pub fn stop_http_bridge(&self) {
-        self.bridge_handle.lock().unwrap().take();
+        self.bridge_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     // ── Helpers that return effective values ────────────────
 
     /// Network connect timeout in seconds. Default 5s, multiplied when VPN mode on.
     pub fn connect_timeout_secs(&self) -> u64 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             5 * vpn.timeout_multiplier as u64
         } else {
@@ -396,7 +406,7 @@ impl NetworkConfig {
 
     /// How many retry attempts for API calls. Default 0 (no retry) when VPN off.
     pub fn retry_attempts(&self) -> u32 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         // One reliability retry is always available so mandatory Telegram
         // FLOOD_WAIT cooling periods can resume even when VPN tuning is off.
         if vpn.enabled {
@@ -408,7 +418,7 @@ impl NetworkConfig {
 
     /// Base backoff duration in milliseconds for retries.
     pub fn retry_base_backoff_ms(&self) -> u64 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             vpn.retry_base_backoff_ms
         } else {
@@ -418,7 +428,7 @@ impl NetworkConfig {
 
     /// Max backoff duration in milliseconds for retries.
     pub fn retry_max_backoff_ms(&self) -> u64 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             vpn.retry_max_backoff_ms
         } else {
@@ -428,7 +438,7 @@ impl NetworkConfig {
 
     /// Whether to automatically sleep on FLOOD_WAIT errors.
     pub fn should_respect_flood_wait(&self) -> bool {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         // Telegram rate limits must be honored on every network. The setting
         // remains an advanced override while VPN mode is active.
         if vpn.enabled {
@@ -440,13 +450,13 @@ impl NetworkConfig {
 
     /// Whether proxy is active and has a valid host.
     pub fn is_proxy_active(&self) -> bool {
-        let proxy = self.proxy.read().unwrap();
+        let proxy = self.proxy.read().unwrap_or_else(|e| e.into_inner());
         proxy.enabled && !proxy.host.is_empty()
     }
 
     /// Get proxy address as "host:port" if active.
     pub fn proxy_addr(&self) -> Option<String> {
-        let proxy = self.proxy.read().unwrap();
+        let proxy = self.proxy.read().unwrap_or_else(|e| e.into_inner());
         if proxy.enabled && !proxy.host.is_empty() {
             Some(format!("{}:{}", proxy.host, proxy.port))
         } else {
@@ -456,7 +466,7 @@ impl NetworkConfig {
 
     /// Download bandwidth limit in bytes/sec. 0 = unlimited.
     pub fn download_limit_bytes_per_sec(&self) -> u64 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.bandwidth_limit_down_kbs > 0 {
             vpn.bandwidth_limit_down_kbs as u64 * 1024
         } else {
@@ -466,7 +476,7 @@ impl NetworkConfig {
 
     /// Chunk size in bytes for transfers.
     pub fn chunk_size_bytes(&self) -> usize {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             (vpn.chunk_size_kb as usize) * 1024
         } else {
@@ -476,7 +486,7 @@ impl NetworkConfig {
 
     /// Keep-alive ping interval in seconds. 0 = disabled.
     pub fn keep_alive_interval_sec(&self) -> u32 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             vpn.keep_alive_interval_sec
         } else {
@@ -487,7 +497,7 @@ impl NetworkConfig {
     /// Maximum total uncompressed bytes for a single bulk archive (API).
     /// 0 = unlimited.
     pub fn archive_max_bytes(&self) -> u64 {
-        let vpn = self.vpn.read().unwrap();
+        let vpn = self.vpn.read().unwrap_or_else(|e| e.into_inner());
         if vpn.enabled {
             vpn.archive_max_bytes // 0 = unlimited when VPN is on
         } else {
@@ -512,14 +522,10 @@ pub fn backoff_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
     capped + jitter
 }
 
-fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("network_settings.json"))
-}
+const SETTINGS_FILE: &str = "network_settings.json";
 
 pub fn load_network_config(app: &tauri::AppHandle) -> NetworkConfigSnapshot {
-    let path = match settings_path(app) {
+    let path = match crate::app_paths::app_data_file(app, SETTINGS_FILE) {
         Ok(p) => p,
         Err(_) => {
             return NetworkConfigSnapshot {
@@ -626,65 +632,5 @@ fn write_network_config_at(
         serde_json::to_string_pretty(config)
     }
     .map_err(|error| error.to_string())?;
-    let temporary = parent.join(format!(".network-settings.{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(json.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|error| error.to_string())?;
-        drop(file);
-        replace_network_settings_file(&temporary, path).map_err(|error| error.to_string())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(not(target_os = "windows"))]
-fn replace_network_settings_file(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> std::io::Result<()> {
-    std::fs::rename(source, destination)
-}
-
-#[cfg(target_os = "windows")]
-fn replace_network_settings_file(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    fn wide(path: &std::path::Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    let source = wide(source);
-    let destination = wide(destination);
-    let result = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    crate::atomic_fs::write_private_atomic(path, json.as_bytes()).map_err(|error| error.to_string())
 }

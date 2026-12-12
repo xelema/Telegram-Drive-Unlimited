@@ -1,16 +1,13 @@
 {
-  "expires": "2027-03-09",
-  "reviewed": "2026-12-09",
+  "expires": "2027-03-05",
+  "reviewed": "2026-12-05",
   "advisories": {
     "RUSTSEC-2024-0429": "Transitive GTK VariantStrIter path is not used; requires an upstream Tauri-compatible GTK upgrade.",
     "RUSTSEC-2026-0258": "Actix local servers do not expose an upstream HTTP/2 service; requires an Actix-compatible h2 migration.",
-    "RUSTSEC-2026-0253": "The transitive dav-server cache uses non-panicking key types; a major dependency migration is tracked separately.",
-    "RUSTSEC-2026-0194": "The affected parser handles repository-controlled Tauri plist metadata and the protocol files bundled with wayland-scanner, not untrusted XML.",
-    "RUSTSEC-2026-0195": "The affected parser handles repository-controlled Tauri plist metadata and the protocol files bundled with wayland-scanner, not untrusted XML.",
-    "RUSTSEC-2026-0624": "Telegram Drive opens 7z archives with Archive and BlockDecoder and writes each selected entry itself under a sanitised file name. It never calls the decompress helpers that join entry names to a destination. The fixed 0.21 line needs Rust 1.93 and is an incompatible API migration."
+    "RUSTSEC-2026-0253": "The transitive dav-server cache uses non-panicking key types; a major dependency migration is tracked separately."
   },
   "yankedCrates": {
     "glass_pumpkin@1.10.0": "Transitive grammers dependency requiring a separate Telegram protocol compatibility migration."
   },
-  "policy": "Temporary exact transitive baseline only. New RustSec advisories fail cargo-deny. The 2026-10-01 review re-ran cargo-deny 0.18.7 against the locked graph: every entry below is still reported and none is cleared by a compatible update. Remove entries as compatible fixes land; do not extend the expiry without review. The 2026-11-13 resolver security backport removed the resolved RUSTSEC-2026-0118 and RUSTSEC-2026-0119 exceptions; the expiry and remaining exceptions are unchanged. The 2026-12-09 review checked the locked graph against the RustSec entries published by osv.dev, because the review environment could not fetch the advisory database for cargo-deny, and against the crates.io index for yanked versions. Compatible updates resolve RUSTSEC-2026-0185, RUSTSEC-2026-0338 to 0340, RUSTSEC-2026-0342, RUSTSEC-2026-0523 and 0524 (quinn-proto 0.11.19), RUSTSEC-2026-0538 (quinn-udp 0.5.16), RUSTSEC-2026-0649, 0650 and 0659 (serde_json 1.0.157) and RUSTSEC-2026-0381 to 0383 (rustls-webpki 0.103.17, webpki-root-certs 1.0.12). chacha20 0.10.2 replaces the yanked 0.10.0, so that exception is removed, and async-executor, clipboard-win, pin-project-lite and sha2 move off yanked versions. The five earlier exceptions are still reported and each fix needs an incompatible upgrade. RUSTSEC-2026-0624 is added with its rationale. Transitive unmaintained notices for chrono, proc-macro-error, zbus_names, zvariant and zvariant_derive do not block under the workspace scope. cargo-deny 0.18.7 in the Dependency assurance workflow reported RUSTSEC-2026-0624 as the only remaining error on this graph before the exception was added."
+  "policy": "The 2026-12-05 review cleared both quick-xml advisories and five yanked versions. GTK, Actix and DAV constraints still block three fixes. Keep glass_pumpkin pinned pending Telegram sign-in and 2FA review. New RustSec advisories fail cargo-deny. Remove resolved entries and do not extend the expiry without explicit review."
 }

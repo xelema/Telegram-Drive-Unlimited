@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -12,6 +11,8 @@ pub struct WebDavSettingsFile {
     pub enabled: bool,
     pub port: u16,
     pub write_enabled: bool,
+    #[serde(default)]
+    pub expose_unlocked_encrypted: bool,
     pub token_hash: Option<String>,
 }
 
@@ -21,6 +22,7 @@ impl Default for WebDavSettingsFile {
             enabled: false,
             port: DEFAULT_WEBDAV_PORT,
             write_enabled: false,
+            expose_unlocked_encrypted: false,
             token_hash: None,
         }
     }
@@ -32,6 +34,8 @@ pub struct WebDavSettingsResponse {
     pub enabled: bool,
     pub port: u16,
     pub write_enabled: bool,
+    #[serde(default)]
+    pub expose_unlocked_encrypted: bool,
     pub token_set: bool,
     pub running: bool,
     pub last_error: Option<String>,
@@ -43,17 +47,10 @@ pub struct WebDavTokenResponse {
     pub url: String,
 }
 
-fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    Ok(dir.join("webdav_settings.json"))
-}
+const SETTINGS_FILE: &str = "webdav_settings.json";
 
 pub fn load_settings(app: &AppHandle) -> WebDavSettingsFile {
-    settings_path(app)
+    crate::app_paths::app_data_file(app, SETTINGS_FILE)
         .ok()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|contents| serde_json::from_str(&contents).ok())
@@ -61,17 +58,9 @@ pub fn load_settings(app: &AppHandle) -> WebDavSettingsFile {
 }
 
 fn save_settings(app: &AppHandle, settings: &WebDavSettingsFile) -> Result<(), String> {
-    let path = settings_path(app)?;
-    let temp_path = path.with_extension("json.tmp");
+    let path = crate::app_paths::app_data_file(app, SETTINGS_FILE)?;
     let contents = serde_json::to_vec_pretty(settings).map_err(|error| error.to_string())?;
-    std::fs::write(&temp_path, contents).map_err(|error| error.to_string())?;
-    if std::fs::rename(&temp_path, &path).is_ok() {
-        return Ok(());
-    }
-    // Windows cannot atomically rename over an existing file. Fall back to an
-    // overwriting copy while retaining the temp file until the copy succeeds.
-    std::fs::copy(&temp_path, &path).map_err(|error| error.to_string())?;
-    std::fs::remove_file(&temp_path).map_err(|error| error.to_string())
+    crate::atomic_fs::write_private_atomic(&path, &contents).map_err(|error| error.to_string())
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
@@ -96,6 +85,7 @@ fn response(app: &AppHandle, settings: WebDavSettingsFile) -> WebDavSettingsResp
         enabled: settings.enabled,
         port: settings.port,
         write_enabled: settings.write_enabled,
+        expose_unlocked_encrypted: settings.expose_unlocked_encrypted,
         token_set: settings.token_hash.is_some(),
         running,
         last_error,
@@ -129,6 +119,7 @@ pub async fn cmd_update_webdav_settings(
     enabled: bool,
     port: u16,
     write_enabled: bool,
+    expose_unlocked_encrypted: Option<bool>,
     app: AppHandle,
 ) -> Result<WebDavSettingsResponse, String> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -143,12 +134,15 @@ pub async fn cmd_update_webdav_settings(
     if enabled && settings.token_hash.is_none() {
         return Err("Generate a WebDAV connection link before enabling the server".to_string());
     }
-    let changed = settings.enabled != enabled
+    let expose = expose_unlocked_encrypted.unwrap_or(settings.expose_unlocked_encrypted);
+    let changed = settings.expose_unlocked_encrypted != expose
+        || settings.enabled != enabled
         || settings.port != port
         || settings.write_enabled != write_enabled;
     settings.enabled = enabled;
     settings.port = port;
     settings.write_enabled = write_enabled;
+    settings.expose_unlocked_encrypted = expose;
     save_settings(&app, &settings)?;
     drop(write_guard);
 

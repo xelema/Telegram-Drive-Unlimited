@@ -121,7 +121,15 @@ fn target(data: &Path, owner: i64, pack: &OfflinePack, file: &WorkspaceFile) -> 
     Ok(pack_directory(data, owner, &pack.id)?.join(assets::file_name(file)))
 }
 
-fn existing_path(data: &Path, owner: i64, pack: &OfflinePack, item: &PackItem) -> Result<PathBuf> {
+pub(crate) fn existing_path(
+    data: &Path,
+    owner: i64,
+    pack: &OfflinePack,
+    item: &PackItem,
+) -> Result<PathBuf> {
+    if item.file.file.reserved_multipart() {
+        return Err("MULTIPART_OFFLINE_UNAVAILABLE".into());
+    }
     let base = offline_root(data, owner)
         .canonicalize()
         .map_err(|_| "OFFLINE_FILE_MISSING")?;
@@ -172,7 +180,7 @@ fn save(store: &Store, pack: &mut OfflinePack) -> Result<()> {
     store.put_record(KIND, &pack.id, pack)
 }
 
-fn read_pack(store: &Store, id: &str) -> Result<OfflinePack> {
+pub(crate) fn read_pack(store: &Store, id: &str) -> Result<OfflinePack> {
     let pack = store
         .record::<OfflinePack>(KIND, id)?
         .ok_or("PACK_NOT_FOUND")?;
@@ -207,6 +215,9 @@ fn create_record(
         let file = store
             .file(&key)?
             .ok_or("FILE_NOT_INDEXED: Scan the full folder before creating this pack")?;
+        if file.file.reserved_multipart() {
+            return Err("MULTIPART_OFFLINE_UNAVAILABLE".into());
+        }
         let protected = file.file.encryption_state != "plain";
         files.push(PackItem { file, status: if protected {"unsupported"} else {"pending"}.into(), downloaded_bytes: 0,
             error: protected.then(||"ENCRYPTED_OFFLINE_UNAVAILABLE: Export protected files through your unlocked vault".into()) });
@@ -282,6 +293,14 @@ pub fn maintain(data: &Path, owner: i64) -> Result<Vec<OfflinePack>> {
                 .map(|item| existing_path(data, owner, &pack, item).is_ok())
                 .collect::<Vec<_>>();
             for (item, complete) in pack.files.iter_mut().zip(verified) {
+                if item.file.file.reserved_multipart() {
+                    if item.status != "unsupported" {
+                        item.status = "unsupported".into();
+                        item.error = Some("MULTIPART_OFFLINE_UNAVAILABLE".into());
+                        changed = true;
+                    }
+                    continue;
+                }
                 if item.status == "ready" && !complete {
                     item.status = "pending".into();
                     item.downloaded_bytes = 0;
@@ -591,7 +610,7 @@ async fn run_pack(
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| e.to_string())?;
-        if free_bytes(&account.root, account.owner)? < file.file.size.saturating_add(RESERVE) {
+        if free_bytes(&account.root, account.owner)? < RESERVE {
             mutate_running(&account, &id, &run, |pack| {
                 pack.status = "waiting".into();
                 pack.waiting_reason = Some("WAITING_FOR_STORAGE".into());
@@ -624,14 +643,14 @@ async fn run_pack(
         let operation = async {
             let (client, media) = assets::remote_media(&app, &account, &file).await?;
             let mut last = Instant::now() - Duration::from_secs(1);
-            assets::download(
+            assets::download_pack(
                 assets::DownloadSource {
                     app: &app,
                     account: &account,
                     client: &client,
                 },
+                &file,
                 &media,
-                file.file.size,
                 &path,
                 || {
                     cancelled.load(Ordering::SeqCst)
@@ -668,6 +687,7 @@ async fn run_pack(
         if read_pack(&Store::open(&account.root, account.owner)?, &id)?.files[index].status
             == "cancelled"
         {
+            super::pack_resume::discard(&path)?;
             let _ = tokio::fs::remove_file(&path).await;
             continue;
         }
@@ -715,6 +735,15 @@ async fn run_pack(
         }
         emit(&app, &account, &id);
     }
+}
+
+fn discard_cancelled_parts(account: &AccountGuard, pack: &OfflinePack) -> Result<()> {
+    for item in &pack.files {
+        if pack.status == "cancelled" || item.status == "cancelled" {
+            super::pack_resume::discard(&target(&account.root, account.owner, pack, &item.file)?)?;
+        }
+    }
+    Ok(())
 }
 
 fn launch(app: tauri::AppHandle, account: AccountGuard, id: String) -> Result<OfflinePack> {
@@ -773,6 +802,11 @@ fn launch(app: tauri::AppHandle, account: AccountGuard, id: String) -> Result<Of
                 pack.waiting_reason = Some(error);
                 pack.active_run = None;
             });
+        }
+        if let Ok(pack) =
+            Store::open(&account.root, account.owner).and_then(|store| read_pack(&store, &id))
+        {
+            let _ = discard_cancelled_parts(&account, &pack);
         }
         if let Ok(directory) = pack_directory(&account.root, account.owner, &id) {
             clean_partials(&directory);
@@ -932,6 +966,9 @@ pub async fn cmd_offline_pack_action(
     account.validate()?;
     if matches!(action.as_str(), "start" | "retry" | "retry_file") {
         return launch(app, account, pack_id).map(Some);
+    }
+    if matches!(action.as_str(), "cancel" | "cancel_file") && !jobs().contains_key(&key) {
+        discard_cancelled_parts(&account, &pack)?;
     }
     if action == "remove" {
         // Download cancellation drops the future and its private partial. Wait

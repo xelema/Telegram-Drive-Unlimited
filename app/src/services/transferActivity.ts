@@ -1,3 +1,5 @@
+import { type as osType, version as osVersion } from '@tauri-apps/plugin-os';
+import { version as appVersion } from '../../package.json';
 import { invoke } from '@tauri-apps/api/core';
 import type { DesktopTransferJob, TransferDirection, TransferKind, TransferStatus } from './desktopTransferEngine';
 
@@ -7,7 +9,7 @@ export interface ActivityJob extends DesktopTransferJob {
   errorCategory?: TransferErrorCategory | null;
   persistencePending?: boolean;
 }
-export interface LegacyTransfer {
+interface LegacyTransfer {
   id: string;
   filename: string;
   direction: TransferDirection;
@@ -17,8 +19,9 @@ export interface LegacyTransfer {
   totalBytes: number;
   canAdopt: boolean;
 }
-export interface TransferActivitySnapshot {
+interface TransferActivitySnapshot {
   ownerId: string;
+  totalJobs?: number;
   jobs: ActivityJob[];
   legacy: LegacyTransfer[];
 }
@@ -28,7 +31,7 @@ export const protectedActivityMetadata = (job: DesktopTransferJob): boolean =>
   || Boolean(job.protectMetadata && job.protectionMode !== 'standard')
   || ['waiting_for_unlock', 'encrypting', 'decrypting'].includes(job.status);
 
-export function projectActivityJob(job: ActivityJob): ActivityJob {
+function projectActivityJob(job: ActivityJob): ActivityJob {
   return protectedActivityMetadata(job) ? {
     ...job, filename: '', path: undefined, url: undefined, savePath: undefined, tempZipPath: undefined,
     error: undefined, totalBytes: 0, transferredBytes: 0, speedBytesPerSec: 0,
@@ -45,11 +48,37 @@ export const discardLegacyTransfers = (ownerId: string, ids: string[]) => invoke
 
 const allowed = <T extends string>(value: T | null | undefined, values: readonly string[]): T | null => value && values.includes(value) ? value : null;
 
-export function redactedTransferReport(jobs: readonly ActivityJob[], now = new Date()): string {
+function reportOperatingSystem() {
+  try {
+    return {
+      platform: allowed(osType(), ['windows', 'macos', 'linux']),
+      version: osVersion().match(/^\d{1,5}(?:\.\d{1,10}){0,3}(?=$|[-+ ])/u)?.[0] ?? null,
+    };
+  } catch {
+    return { platform: null, version: null };
+  }
+}
+
+export function redactedTransferReport(snapshot: TransferActivitySnapshot, current: boolean): string {
+  const jobs = snapshot.jobs.slice(0, 500);
+  // Older backends return at most 500 rows and do not provide an exact total at the cap.
+  const observed = snapshot.totalJobs;
+  const total = typeof observed === 'number' && Number.isSafeInteger(observed) && observed >= snapshot.jobs.length
+    ? observed : snapshot.jobs.length < 500 ? snapshot.jobs.length : null;
+  const counts = { uploads: 0, downloads: 0, failed: 0 };
+  for (const job of jobs) {
+    if (job.direction === 'upload') counts.uploads++;
+    if (job.direction === 'download') counts.downloads++;
+    if (job.status === 'failed') counts.failed++;
+  }
   return JSON.stringify({
     schemaVersion: 1,
-    generatedAt: now.toISOString(),
-    transfers: jobs.slice(0, 500).map(job => ({
+    generatedAt: new Date().toISOString(),
+    appVersion,
+    operatingSystem: reportOperatingSystem(),
+    coverage: { status: current && total === jobs.length ? 'complete' : 'partial', reported: jobs.length, total },
+    counts,
+    transfers: jobs.map(job => ({
       direction: allowed(job.direction, ["upload", "download"]),
       kind: allowed(job.kind, ["local_upload", "url_upload", "download"]),
       status: allowed(job.status, ["pending", "paused", "waiting_for_network", "cooldown", "downloading", "uploading", "encrypting", "decrypting", "verifying", "waiting_for_unlock", "completed", "failed", "cancelled"]),

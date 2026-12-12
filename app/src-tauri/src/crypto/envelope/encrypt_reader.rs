@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const CHUNK_AAD_DOMAIN: &[u8] = b"telegram-drive:tdenc2:chunk";
 const FINAL_AAD_DOMAIN: &[u8] = b"telegram-drive:tdenc2:final";
@@ -36,7 +36,7 @@ impl EncryptionSession {
     pub fn new_with_keys(
         plaintext_length: u64,
         key_slots: Vec<KeySlotEntry>,
-        metadata_plaintext: Vec<u8>,
+        metadata_plaintext: Zeroizing<Vec<u8>>,
         dek: SecretKey,
         file_uuid: [u8; 16],
         nonce_prefix: [u8; 16],
@@ -54,7 +54,7 @@ impl EncryptionSession {
         let parsed = EnvelopeHeader::parse(&header_bytes)?;
         parsed.verify_and_decrypt_metadata(&dek)?;
         let total_ciphertext_length =
-            calculate_ciphertext_length(plaintext_length, chunk_size, header_bytes.len() as u32)?;
+            calculate_ciphertext_length(plaintext_length, chunk_size, parsed.core.header_length)?;
         let content_key = kdf::derive_domain_key_32(dek.expose(), kdf::domains::CONTENT_ENC)?;
         Ok(Self {
             file_uuid,
@@ -63,7 +63,7 @@ impl EncryptionSession {
             nonce_prefix,
             chunk_size,
             total_plaintext_length: plaintext_length,
-            chunk_count: calculate_chunk_count(plaintext_length, chunk_size),
+            chunk_count: calculate_chunk_count(plaintext_length, chunk_size)?,
             metadata_ct_length: parsed.core.encrypted_metadata_length as usize,
             header_authenticator: parsed.core.header_authenticator,
             header_bytes,
@@ -76,12 +76,17 @@ impl EncryptionSession {
     /// ciphertext, so the parts already sent remain valid.
     pub fn from_header(header_bytes: Vec<u8>, dek: SecretKey) -> CryptoResult<Self> {
         let parsed = EnvelopeHeader::parse(&header_bytes)?;
+        if parsed.core.header_length as usize != header_bytes.len() {
+            return Err(crate::crypto::error::CryptoError::header_invalid(
+                "Unexpected bytes after resumed header",
+            ));
+        }
         parsed.verify_and_decrypt_metadata(&dek)?;
         let chunk_size = parsed.core.chunk_size;
         policy::validate_chunk_size(chunk_size)?;
         let plaintext_length = parsed.core.total_plaintext_length;
         let total_ciphertext_length =
-            calculate_ciphertext_length(plaintext_length, chunk_size, header_bytes.len() as u32)?;
+            calculate_ciphertext_length(plaintext_length, chunk_size, parsed.core.header_length)?;
         let content_key = kdf::derive_domain_key_32(dek.expose(), kdf::domains::CONTENT_ENC)?;
         Ok(Self {
             file_uuid: parsed.core.file_uuid,
@@ -90,7 +95,7 @@ impl EncryptionSession {
             nonce_prefix: parsed.core.nonce_prefix,
             chunk_size,
             total_plaintext_length: plaintext_length,
-            chunk_count: calculate_chunk_count(plaintext_length, chunk_size),
+            chunk_count: calculate_chunk_count(plaintext_length, chunk_size)?,
             metadata_ct_length: parsed.core.encrypted_metadata_length as usize,
             header_authenticator: parsed.core.header_authenticator,
             header_bytes,
@@ -144,11 +149,12 @@ pub struct EncryptingReader<R: AsyncRead + Unpin> {
     state: EncryptState,
     output: Vec<u8>,
     output_position: usize,
-    plaintext_chunk: Vec<u8>,
+    plaintext_chunk: Zeroizing<Vec<u8>>,
     plaintext_chunk_filled: usize,
     chunk_index: u64,
     plaintext_read: u64,
     plaintext_hasher: Sha256,
+    expected_prefixes: Option<zeroize::Zeroizing<Vec<[u8; 32]>>>,
     ciphertext_emitted: u64,
 }
 
@@ -160,13 +166,18 @@ impl<R: AsyncRead + Unpin> EncryptingReader<R> {
             state: EncryptState::EmittingHeader,
             output: Vec::new(),
             output_position: 0,
-            plaintext_chunk: Vec::new(),
+            plaintext_chunk: Zeroizing::new(Vec::new()),
             plaintext_chunk_filled: 0,
             chunk_index: 0,
             plaintext_read: 0,
             plaintext_hasher: Sha256::new(),
+            expected_prefixes: None,
             ciphertext_emitted: 0,
         }
+    }
+
+    pub(crate) fn verify_source(&mut self, prefixes: zeroize::Zeroizing<Vec<[u8; 32]>>) {
+        self.expected_prefixes = Some(prefixes);
     }
 
     pub fn total_ciphertext_length(&self) -> u64 {
@@ -185,6 +196,14 @@ impl<R: AsyncRead + Unpin> EncryptingReader<R> {
         let length = self.plaintext_chunk_filled;
         self.plaintext_hasher
             .update(&self.plaintext_chunk[..length]);
+        if let Some(expected) = &self.expected_prefixes {
+            let actual: [u8; 32] = self.plaintext_hasher.clone().finalize().into();
+            if expected.get(self.chunk_index as usize) != Some(&actual) {
+                return Err(std::io::Error::other(
+                    "Source changed after upload validation",
+                ));
+            }
+        }
         let aad = self
             .session
             .chunk_aad(self.chunk_index, self.plaintext_read, length as u32);
@@ -208,7 +227,7 @@ impl<R: AsyncRead + Unpin> EncryptingReader<R> {
 
     fn build_final_record(&mut self) -> std::io::Result<Vec<u8>> {
         let digest = self.plaintext_hasher.clone().finalize();
-        let mut plaintext = vec![0u8; policy::FINAL_RECORD_PLAINTEXT_SIZE];
+        let mut plaintext = Zeroizing::new([0u8; policy::FINAL_RECORD_PLAINTEXT_SIZE]);
         plaintext[..4].copy_from_slice(&self.session.chunk_count.to_le_bytes());
         plaintext[4..12].copy_from_slice(&self.session.total_plaintext_length.to_le_bytes());
         plaintext[12..44].copy_from_slice(&digest);
@@ -218,12 +237,11 @@ impl<R: AsyncRead + Unpin> EncryptingReader<R> {
             .encrypt(
                 XNonce::from_slice(&self.session.nonce(policy::FINAL_RECORD_NONCE_INDEX)),
                 Payload {
-                    msg: &plaintext,
+                    msg: &plaintext[..],
                     aad: &self.session.final_aad(),
                 },
             )
             .map_err(|_| std::io::Error::other("Final record encryption failed"))?;
-        plaintext.zeroize();
         Ok(ciphertext)
     }
 }
@@ -288,8 +306,8 @@ impl<R: AsyncRead + Unpin> AsyncRead for EncryptingReader<R> {
                     }
                 }
                 EncryptState::CheckingEof => {
-                    let mut extra = [0u8; 1];
-                    let mut read_buffer = ReadBuf::new(&mut extra);
+                    let mut extra = Zeroizing::new([0u8; 1]);
+                    let mut read_buffer = ReadBuf::new(&mut extra[..]);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut read_buffer) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),

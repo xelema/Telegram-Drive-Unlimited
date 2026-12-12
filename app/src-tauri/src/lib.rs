@@ -1,4 +1,5 @@
 pub mod app_log;
+pub(crate) mod app_paths;
 pub(crate) mod app_time;
 pub mod crypto;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -64,8 +65,10 @@ fn init_com_on_worker_thread() {
     }
 }
 
+pub(crate) mod atomic_fs;
 pub mod bandwidth;
 pub mod commands;
+pub mod error_codes;
 mod external_files;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod heic;
@@ -101,13 +104,19 @@ pub mod api_secret;
 pub mod crypto_commands;
 pub mod db;
 mod db_migrations;
+pub mod file_export;
 pub mod file_inventory;
 pub mod fmp4_remux;
 pub mod folder_layout;
-pub mod jni_cache;
+// The cache implementation is supplied only by the private checkout.
+#[rustfmt::skip]
+#[cfg(target_os = "android")]
+mod jni_cache;
 mod local_cors;
 pub(crate) mod local_search;
 pub mod mp4_utils;
+pub(crate) mod multipart;
+pub mod profiles;
 pub(crate) mod scheduled_publication;
 pub mod server;
 mod server_lifecycle;
@@ -232,14 +241,18 @@ pub async fn restart_api_server(app: &tauri::AppHandle) -> Result<(), String> {
             {
                 Ok(Some(listener)) => listener,
                 Ok(None) => {
-                    let _ = startup_sender.take().unwrap().send(Ok(()));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Ok(()));
+                    }
                     return;
                 }
                 Err(error) => {
                     let message = format!("Could not start REST API on port {api_port}: {error}");
                     log::error!("{message}");
                     lifecycle_for_thread.set_error(generation, message.clone());
-                    let _ = startup_sender.take().unwrap().send(Err(message));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Err(message));
+                    }
                     return;
                 }
             };
@@ -264,18 +277,24 @@ pub async fn restart_api_server(app: &tauri::AppHandle) -> Result<(), String> {
                     let message = format!("Could not start REST API on port {api_port}: {error}");
                     log::error!("{message}");
                     lifecycle_for_thread.set_error(generation, message.clone());
-                    let _ = startup_sender.take().unwrap().send(Err(message));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Err(message));
+                    }
                     return;
                 }
             };
             if !lifecycle_for_thread.install_handle(generation, server.handle()) {
                 server.handle().stop(false).await;
-                let _ = startup_sender.take().unwrap().send(Ok(()));
+                if let Some(tx) = startup_sender.take() {
+                    let _ = tx.send(Ok(()));
+                }
                 let _ = server.await;
                 return;
             }
             log::info!("REST API server started on http://127.0.0.1:{}", api_port);
-            let _ = startup_sender.take().unwrap().send(Ok(()));
+            if let Some(tx) = startup_sender.take() {
+                let _ = tx.send(Ok(()));
+            }
             let result = server.await;
             let error = result
                 .err()
@@ -341,12 +360,14 @@ pub async fn restart_webdav_server(app: &tauri::AppHandle) -> Result<(), String>
         .state::<Arc<vpn_optimizer::NetworkConfig>>()
         .inner()
         .clone();
+    let crypto = app.state::<crypto::state::CryptoState>().inner().clone();
+    let expose = settings.expose_unlocked_encrypted;
     let webdav_account_root = app
         .path()
         .app_data_dir()
         .map_err(|error| error.to_string())?;
-    let staging_dir = match app.path().app_cache_dir() {
-        Ok(path) => path.join("webdav-staging"),
+    let staging_dir = match app_paths::app_cache_subdir(app, "webdav-staging") {
+        Ok(path) => path,
         Err(error) => {
             let message = format!("Could not resolve the WebDAV cache directory: {error}");
             lifecycle.set_error(generation, message.clone());
@@ -368,7 +389,9 @@ pub async fn restart_webdav_server(app: &tauri::AppHandle) -> Result<(), String>
                 let message = format!("Could not create the WebDAV staging directory: {error}");
                 log::error!("{message}");
                 lifecycle_for_thread.set_error(generation, message.clone());
-                let _ = startup_sender.take().unwrap().send(Err(message));
+                if let Some(tx) = startup_sender.take() {
+                    let _ = tx.send(Err(message));
+                }
                 return;
             }
             if let Ok(mut entries) = tokio::fs::read_dir(&staging_dir).await {
@@ -390,6 +413,12 @@ pub async fn restart_webdav_server(app: &tauri::AppHandle) -> Result<(), String>
                 write_enabled,
                 staging_dir,
                 webdav_account_root,
+            )
+            .with_unlocked_encrypted(
+                crypto,
+                expose,
+                lifecycle_for_thread.clone(),
+                generation,
             );
             log::info!("Starting WebDAV server on 127.0.0.1:{port}");
             let listener = match server_lifecycle::bind_loopback_with_retry(
@@ -401,14 +430,18 @@ pub async fn restart_webdav_server(app: &tauri::AppHandle) -> Result<(), String>
             {
                 Ok(Some(listener)) => listener,
                 Ok(None) => {
-                    let _ = startup_sender.take().unwrap().send(Ok(()));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Ok(()));
+                    }
                     return;
                 }
                 Err(error) => {
                     let message = format!("Could not start WebDAV on port {port}: {error}");
                     log::error!("{message}");
                     lifecycle_for_thread.set_error(generation, message.clone());
-                    let _ = startup_sender.take().unwrap().send(Err(message));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Err(message));
+                    }
                     return;
                 }
             };
@@ -419,18 +452,24 @@ pub async fn restart_webdav_server(app: &tauri::AppHandle) -> Result<(), String>
                     let message = format!("Could not start WebDAV on port {port}: {error}");
                     log::error!("{message}");
                     lifecycle_for_thread.set_error(generation, message.clone());
-                    let _ = startup_sender.take().unwrap().send(Err(message));
+                    if let Some(tx) = startup_sender.take() {
+                        let _ = tx.send(Err(message));
+                    }
                     return;
                 }
             };
             if !lifecycle_for_thread.install_handle(generation, server.handle()) {
                 server.handle().stop(false).await;
-                let _ = startup_sender.take().unwrap().send(Ok(()));
+                if let Some(tx) = startup_sender.take() {
+                    let _ = tx.send(Ok(()));
+                }
                 let _ = server.await;
                 return;
             }
             log::info!("WebDAV server started on http://127.0.0.1:{port}");
-            let _ = startup_sender.take().unwrap().send(Ok(()));
+            if let Some(tx) = startup_sender.take() {
+                let _ = tx.send(Ok(()));
+            }
             let result = server.await;
             let error = result
                 .err()
@@ -950,7 +989,7 @@ pub fn run() {
     }
     app_log::init();
 
-    let stream_token = generate_stream_token();
+    let stream_token = commands::streaming::StreamToken::from(generate_stream_token());
 
     // Shared handle for stopping the Actix streaming server during shutdown
     let server_handle: Arc<std::sync::Mutex<Option<actix_web::dev::ServerHandle>>> =
@@ -1003,6 +1042,7 @@ pub fn run() {
     let app = builder
         .setup(move |app| {
             startup_smoke::validate_profile(app.handle())?;
+            app.manage(file_export::ExportJobs::default());
             // Attach the log file first so every later setup failure is
             // recorded where the startup dialog can point to it.
             match app.path().app_log_dir() {
@@ -1125,13 +1165,18 @@ pub fn run() {
 
             app.manage(TelegramState {
                 client: Arc::new(Mutex::new(None)),
+                flood_wait_until_ms: Default::default(),
+                flood_notify: Default::default(),
+                flood_owners: Default::default(),
                 sync_readiness: Default::default(),
                 session: Arc::new(Mutex::new(None)),
                 phone_login: Arc::new(Mutex::new(None)),
+                qr_pending: Default::default(),
                 password_token: Arc::new(Mutex::new(None)),
                 api_id: Arc::new(Mutex::new(None)),
                 auth_attempt_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 runner_shutdown: Arc::new(std::sync::Mutex::new(None)),
+                runner_done:Arc::new(tokio::sync::Mutex::new(None)),
                 runner_count: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 #[cfg(desktop)]
                 scheduled_receipts: Default::default(),
@@ -1163,7 +1208,8 @@ pub fn run() {
                 log::error!("Failed to get app data dir for encryption vault: {}", e);
                 e
             })?;
-            let crypto_vault_path = crypto_data_dir.join("encryption").join("vault.v2");
+            profiles::startup(&crypto_data_dir)?;
+            let crypto_vault_path = profiles::active_vault_path(&crypto_data_dir)?;
             let crypto_vault = Box::new(crypto::vault::file::FileVault::new(crypto_vault_path));
             let crypto_state = crypto::state::CryptoState::new(crypto_vault);
             let crypto_state_for_auto_lock = crypto_state.clone();
@@ -1197,7 +1243,7 @@ pub fn run() {
                 e
             })?;
             let cache_root = app_data_dir.join("streaming");
-            let cache_limit = transcode::persisted_cache_limit_bytes(&app_data_dir);
+            let cache_limit = transcode::persisted_cache_limit_bytes(app.handle());
             let transcode_manager =
                 transcode::TranscodeManager::new_with_max_cache_bytes(cache_root, cache_limit).with_transport(net_config.clone(),app.state::<Arc<bandwidth::BandwidthManager>>().inner().clone());
             // Detect FFmpeg (non-blocking spawn)
@@ -1218,7 +1264,7 @@ pub fn run() {
                 let start_config = net_config.clone();
                 tauri::async_runtime::spawn(async move {
                     let (enabled, is_http_or_https) = {
-                        let proxy = start_config.proxy.read().unwrap();
+                        let proxy = start_config.proxy.read().unwrap_or_else(|e| e.into_inner());
                         (proxy.enabled, proxy.proxy_type == "http" || proxy.proxy_type == "https")
                     };
                     if enabled && is_http_or_https {
@@ -1279,14 +1325,16 @@ pub fn run() {
                     return;
                 };
                 match server::start_server_with_listener(
-                    state,
-                    token_for_server,
-                    db_pool_for_server,
-                    transcode_for_server,
-                    crypto_for_server,
-                    share_account_root,
-                    network_for_server,
-                    bandwidth_for_server,
+                    server::StreamContext {
+                        state,
+                        token: token_for_server,
+                        db_pool: db_pool_for_server,
+                        transcode_manager: transcode_for_server,
+                        crypto_state: crypto_for_server,
+                        account_root: share_account_root,
+                        network: network_for_server,
+                        bandwidth: bandwidth_for_server,
+                    },
                     listener,
                 ) {
                     Ok(server) => {
@@ -1367,6 +1415,12 @@ pub fn run() {
             workspace::storage::cmd_storage_read,
             workspace::storage::cmd_storage_limits,
             workspace::storage::cmd_storage_clear,
+            workspace::portability::cmd_organization_export,
+            workspace::portability::cmd_organization_preview,
+            workspace::portability::cmd_organization_apply,
+            workspace::portability::cmd_organization_imports,
+            workspace::portability::cmd_organization_undo_preview,
+            workspace::portability::cmd_organization_undo,
             workspace::cmd_workspace_account,
             workspace::cmd_workspace_read,
             workspace::cmd_workspace_mutate,
@@ -1376,9 +1430,16 @@ pub fn run() {
             workspace::assets::cmd_workspace_asset,
             workspace::assets::cmd_workspace_cancel_asset,
             workspace::cleanup::cmd_cleanup_list,
+            workspace::cleanup::cmd_cleanup_duplicates,
             workspace::cleanup::cmd_cleanup_schedule,
             workspace::cleanup::cmd_cleanup_restore,
             workspace::cleanup::cmd_cleanup_process,
+            file_export::cmd_verify_file_export,
+            file_export::cmd_open_export_item,
+            file_export::cmd_recover_local_file,
+            file_export::cmd_export_offline_pack,
+            file_export::cmd_export_selected_files,
+            file_export::cmd_cancel_file_export,
             workspace::packs::cmd_offline_packs_list,
             workspace::packs::cmd_offline_pack_create,
             workspace::packs::cmd_offline_pack_action,
@@ -1408,6 +1469,12 @@ pub fn run() {
             commands::cmd_delete_file,
             commands::cmd_download_file,
             commands::cmd_move_files,
+            #[cfg(desktop)]
+            multipart::cmd_copy_multipart,
+            #[cfg(desktop)]
+            multipart::cmd_manage_multipart,
+            #[cfg(desktop)]
+            multipart::cmd_pending_multipart,
             commands::cmd_create_folder,
             commands::cmd_delete_folder,
             commands::cmd_rename_folder,
@@ -1423,6 +1490,14 @@ pub fn run() {
             commands::cmd_set_preview_cache_limit,
             commands::cmd_set_preview_pinned,
             commands::cmd_logout,
+            #[cfg(desktop)]
+            commands::cmd_list_profiles,
+            #[cfg(desktop)]
+            commands::cmd_switch_profile,
+            #[cfg(desktop)]
+            commands::cmd_begin_add_profile,
+            #[cfg(desktop)]
+            commands::cmd_remove_profile,
             commands::cmd_scan_folders,
             commands::cmd_search_global,
             commands::search::cmd_search_local,

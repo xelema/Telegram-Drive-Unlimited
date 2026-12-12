@@ -1,5 +1,6 @@
+import { sanitizeDisplayName } from '../../utils/displayName';
 import { clearImageMemoryCaches } from '../../services/imagePreviewCache';
-import { sourceFolder } from '../../services/fileIdentity';
+import { renameKind, sourceFolder } from '../../services/fileIdentity';
 import { lazy, useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { ORGANIZE_FILES_EVENT } from '../../services/workspace';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -20,23 +21,20 @@ import {
 } from '@dnd-kit/core';
 import { arrayMove, sortableKeyboardCoordinates } from '@dnd-kit/sortable';
 
-import { TelegramFile, BandwidthStats, type SmartView, type StorageInsightResult } from '../../types';
+import { TelegramFile, BandwidthStats, type SmartView, type StorageInsightResult, type DriveGuideAccountProgress, type DriveGuideFileRef } from '../../types';
+import type { DriveGuideRecovery } from '../../services/driveGuide';
+import type { WorkspaceHubTab } from '../workspace/WorkspaceHub';
 import { formatBytes, isMediaFile, isPdfFile, isArchiveFile, isImageFile, copyToClipboard } from '../../utils';
 
 // Components
 import { Sidebar } from './dashboard/Sidebar';
 import { TopBar } from './dashboard/TopBar';
 import { FileExplorer, type SortDirection, type SortField } from './dashboard/FileExplorer';
-import { TransferCenter } from './dashboard/TransferCenter';
-import { MoveToFolderModal } from './dashboard/MoveToFolderModal';
 import { ExternalDropBlocker } from './dashboard/ExternalDropBlocker';
 import type { SettingsTab } from './dashboard/SettingsModal';
-import { RenameFileModal } from './dashboard/RenameFileModal';
-import { KeyboardShortcutsDialog } from './dashboard/KeyboardShortcutsDialog';
-import { DriveConceptTour } from './dashboard/DriveConceptTour';
 import { LazyFeatureBoundary } from '../shared/LazyFeatureBoundary';
 import { SyncDashboard } from './sync/SyncDashboard';
-import { Files, Link, Copy, Check, X, Loader2, Share2 } from 'lucide-react';
+import { Files } from 'lucide-react';
 
 // Hooks
 import { useTelegramConnection } from '../../hooks/useTelegramConnection';
@@ -52,11 +50,14 @@ import { useSupporter } from '../../context/SupporterContext';
 import { DEFAULT_SEARCH_FILTERS, filterAndRankFiles, type FileSearchFilters } from '../../services/fileSearch';
 import { useSupporterPrompt } from '../../hooks/useSupporterPrompt';
 import { type SupporterPromptTrigger } from '../../services/supporterVisibility';
+import { driveGuideProgressFor, newDriveGuideProgress, sameDriveGuideFile } from '../../services/driveGuide';
 import { markDesktopFrontendReady, markDesktopFrontendUnready, type DesktopNavigationRequest } from '../../services/desktopLifecycle';
 import { fileQueryKey, invalidateFolderFileQueries, refreshFolderFiles, updateFileQueryData } from '../../services/fileListRefresh';
 import { getAdjacentPreview, previewFileKey, samePreviewFile as sameFile } from '../../services/previewNavigation';
 import i18n from '../../i18n';
 
+const LazyTransferCenter = lazy(() => import('./dashboard/TransferCenter').then(module => ({ default: module.TransferCenter })));
+const LazyBulkShareResults = lazy(() => import('./dashboard/BulkShareResults').then(module => ({ default: module.BulkShareResults })));
 const LazyRenameFolderModal = lazy(() => import('./dashboard/RenameFolderModal').then(module => ({ default: module.RenameFolderModal })));
 const LazyShareDialog = lazy(() => import('./dashboard/ShareDialog').then(module => ({ default: module.ShareDialog })));
 const RemoteUploadModal = lazy(() => import('./dashboard/RemoteUploadModal').then(module => ({ default: module.RemoteUploadModal })));
@@ -68,11 +69,18 @@ const LazySettingsModal = lazy(() => import('./dashboard/SettingsModal').then((m
 const SupporterOfferDialog = lazy(() => import('../shared/SupporterOfferDialog').then(module => ({ default: module.SupporterOfferDialog })));
 const LazyHelpCenterDialog = lazy(() => import('./dashboard/HelpCenterDialog').then((module) => ({ default: module.HelpCenterDialog })));
 const LazyWorkspaceHub = lazy(() => import('../workspace/WorkspaceHub').then(module => ({ default: module.WorkspaceHub })));
+const LazyMoveToFolderModal = lazy(() => import('./dashboard/MoveToFolderModal').then(module => ({ default: module.MoveToFolderModal })));
+const LazyRenameFileModal = lazy(() => import('./dashboard/RenameFileModal').then(module => ({ default: module.RenameFileModal })));
+const LazyKeyboardShortcutsDialog = lazy(() => import('./dashboard/KeyboardShortcutsDialog').then(module => ({ default: module.KeyboardShortcutsDialog })));
+const LazyDriveConceptTour = lazy(() => import('./dashboard/DriveConceptTour').then(module => ({ default: module.DriveConceptTour })));
+const LazyFirstFileGuide = lazy(() => import('./dashboard/FirstFileGuide').then(module => ({ default: module.FirstFileGuide })));
 
 export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const queryClient = useQueryClient();
     const { t } = useTranslation();
     const [workspaceKeys, setWorkspaceKeys] = useState<string[] | null>(null);
+    const [workspaceInitialTab, setWorkspaceInitialTab] = useState<WorkspaceHubTab>('library');
+    const [workspaceInitialQuery, setWorkspaceInitialQuery] = useState('');
     useEffect(() => {
         const organize = (event: Event) => setWorkspaceKeys((event as CustomEvent<{ keys: string[] }>).detail.keys);
         window.addEventListener(ORGANIZE_FILES_EVENT, organize);
@@ -102,6 +110,20 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     }, [accountId, queryClient]);
 
     const { settings, updateSetting, updateSettings, isLoaded: settingsLoaded } = useSettings();
+    const driveGuideByAccountRef = useRef(settings.driveGuideByAccount);
+    driveGuideByAccountRef.current = settings.driveGuideByAccount;
+    const accountIdRef = useRef(accountId);
+    accountIdRef.current = accountId;
+    const updateDriveGuide = useCallback((ownerId: string, update: (progress: DriveGuideAccountProgress) => DriveGuideAccountProgress) => {
+        if (accountIdRef.current !== ownerId) return;
+        const previous = driveGuideByAccountRef.current ?? {};
+        const progress = previous[ownerId] ?? newDriveGuideProgress();
+        const next = { ...previous, [ownerId]: update(progress) };
+        driveGuideByAccountRef.current = next;
+        updateSetting('driveGuideByAccount', next);
+    }, [updateSetting]);
+    const guideProgress = accountId ? driveGuideProgressFor(settings, accountId) : undefined;
+    const showFirstFileGuide = Boolean(guideProgress && !guideProgress.dismissed);
     const captureMutationScope = useActionScope(accountId);
     const { status: supporterStatus } = useSupporter();
 
@@ -128,6 +150,8 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const [transferCenterOpenRequest, setTransferCenterOpenRequest] = useState(0);
     const [showShortcuts, setShowShortcuts] = useState(false);
     const [showHelp, setShowHelp] = useState(false);
+    const [pendingGuideAction, setPendingGuideAction] = useState<{ ownerId: string; file: DriveGuideFileRef; action: 'open' } | null>(null);
+    const [guideActionBusy, setGuideActionBusy] = useState(false);
     const [supporterOfferTrigger, setSupporterOfferTrigger] = useState<SupporterPromptTrigger | null>(null);
     const [createFolderRequest, setCreateFolderRequest] = useState(0);
     const [activeSmartView, setActiveSmartView] = useState<SmartView | null>('recents');
@@ -166,7 +190,14 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             if (disposed) return;
             fileLoadScopeRef.current.generation++;
             fileLoadSequenceRef.current++;
-            setPreviewFile(file => file?.encryption_state === 'encrypted_unlocked' ? null : file);
+            const keepPlain = (file: TelegramFile | null) => file?.encryption_state === 'encrypted_unlocked' ? null : file;
+            setPreviewFile(keepPlain);
+            setPlayingFile(keepPlain);
+            setPdfFile(keepPlain);
+            setArchiveViewFile(keepPlain);
+            setPreviewContextFiles(files => files.some(file => !keepPlain(file)) ? [] : files);
+            setInternalDrag(null);
+            setRenameRequest(request => request && renameKind(request.file) === 'alias' ? null : request);
             setMoveRequest(null);
             setFolderSyncProgress({ active: false, count: 0 });
             void queryClient.cancelQueries({ queryKey: ['files'] }).then(() => {
@@ -340,12 +371,55 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
     const { uploadQueue, handleManualUpload, handleFolderUpload, handleDropUpload, handleUrlUpload, clearFinished: clearUploads, cancelAll: cancelUploads, pauseAll: pauseUploads, resumeAll: resumeUploads, cancelItem: cancelUploadItem, retryItem: retryUploadItem, retryFailed: retryFailedUploads, retryingFailed: retryingFailedUploads } = useFileUpload(activeFolderId, store, undefined, undefined, accountId ?? undefined);
     const { downloadQueue, queueDownload, queueBulkDownload, clearFinished: clearDownloads, cancelAll: cancelDownloads, pauseAll: pauseDownloads, resumeAll: resumeDownloads, cancelItem: cancelDownloadItem, retryItem: retryDownloadItem } = useFileDownload(store, undefined, undefined, accountId ?? undefined);
 
+    // Keep the user's sort and expanded state across empty queues. Native
+    // navigation can also request the panel before any transfers arrive.
+    const transferCenterRequested = useRef(false);
+    if (transferCenterOpenRequest || uploadQueue.length || downloadQueue.length) transferCenterRequested.current = true;
+
+    useEffect(() => {
+        if (!settingsLoaded || !accountId || driveGuideProgressFor(settings, accountId)) return;
+        // Before 4.3, driveTourSeen recorded a completed onboarding tour.
+        // Preserve those returning profiles without introducing a blocking guide.
+        updateDriveGuide(accountId, progress => settings.driveTourSeen ? { ...progress, dismissed: true } : progress);
+    }, [settingsLoaded, accountId, settings.driveTourSeen, settings.driveGuideByAccount, updateDriveGuide]);
+
+    useEffect(() => {
+        if (!accountId || !guideProgress || guideProgress.uploadedFile) return;
+        const upload = uploadQueue
+            .filter(item => item.ownerId === accountId && item.status === 'success' && item.origin !== 'folder_sync'
+                && Number.isSafeInteger(item.messageId) && (item.messageId ?? 0) > 0 && (item.createdAt ?? 0) >= guideProgress.startedAt)
+            .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))[0];
+        if (!upload || upload.messageId === undefined) return;
+        const file = { folderId: upload.folderId ?? null, messageId: upload.messageId };
+        updateDriveGuide(accountId, progress => progress.uploadedFile ? progress : { ...progress, uploadedFile: file });
+    }, [accountId, guideProgress?.startedAt, guideProgress?.uploadedFile?.messageId, uploadQueue, updateDriveGuide]);
+
+    useEffect(() => {
+        if (!accountId || !guideProgress?.uploadedFile || guideProgress.downloaded) return;
+        const downloaded = downloadQueue.some(item => item.ownerId === accountId && item.status === 'success'
+            && (item.createdAt ?? 0) >= guideProgress.startedAt
+            && sameDriveGuideFile(guideProgress.uploadedFile, { folderId: item.folderId ?? null, messageId: item.messageId }));
+        if (downloaded) updateDriveGuide(accountId, progress => progress.downloaded ? progress : { ...progress, downloaded: true });
+    }, [accountId, guideProgress?.startedAt, guideProgress?.uploadedFile?.messageId, guideProgress?.downloaded, downloadQueue, updateDriveGuide]);
+
+    useEffect(() => {
+        if (!accountId || !guideProgress?.uploadedFile || !guideProgress.downloaded || guideProgress.opened) return;
+        const openedFile = previewFile ?? playingFile ?? pdfFile ?? archiveViewFile;
+        if (!openedFile) return;
+        const opened = { folderId: sourceFolder(openedFile, activeFolderId), messageId: openedFile.id };
+        if (sameDriveGuideFile(guideProgress.uploadedFile, opened)) {
+            updateDriveGuide(accountId, progress => progress.opened ? progress : { ...progress, opened: true });
+            if (guideActionBusy) setGuideActionBusy(false);
+        }
+    }, [accountId, activeFolderId, guideProgress?.uploadedFile?.messageId, guideProgress?.downloaded, guideProgress?.opened,
+        previewFile, playingFile, pdfFile, archiveViewFile, guideActionBusy, updateDriveGuide]);
+
     // Keeps the scheduled supporter offer running. Its returned callback was
     // only used to dismiss the desktop ad banner, which this fork removed.
     useSupporterPrompt(
         Boolean(!accountId || isLoading || isSyncing || previewFile || playingFile || pdfFile || archiveViewFile
             || localPreview || showSettings || showMoveModal || shareFile || showRemoteUpload || showHelp
-            || showShortcuts || renameFolder || renameFileTarget || bulkShareLinks || bulkShareLoading
+            || showShortcuts || showFirstFileGuide || renameFolder || renameFileTarget || bulkShareLinks || bulkShareLoading
             || internalDrag || selectedIds.length || workspaceKeys !== null || searchTerm
             || uploadQueue.some(item => ['pending', 'uploading', 'downloading', 'encrypting', 'verifying'].includes(item.status))
             || downloadQueue.some(item => ['pending', 'cooldown', 'downloading', 'decrypting', 'verifying'].includes(item.status))),
@@ -482,6 +556,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
 
     const handleRename = useCallback((file: TelegramFile) => {
         if (!accountId || !captureMutationScope()()) return;
+        if (!renameKind(file)) return;
         setRenameRequest({ ownerId: accountId, file: { ...file, folder_id: sourceFolder(file, activeFolderId) } });
     }, [accountId, activeFolderId, captureMutationScope]);
 
@@ -524,7 +599,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
         enabled: !previewFile && !playingFile && !pdfFile && !archiveViewFile
             && !showMoveModal && !showSettings && !showShortcuts && !showHelp && !supporterOfferTrigger && workspaceKeys === null
             && !showRemoteUpload && !shareFile && !bulkShareLinks
-            && settings.driveTourSeen
+            && settings.driveTourSeen && !showFirstFileGuide
     });
 
     const handlePreview = (file: TelegramFile, orderedFiles?: TelegramFile[], localPath?: string) => {
@@ -583,6 +658,106 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             setPdfFile(null);
             setArchiveViewFile(null);
         }
+    };
+
+    const runFirstFileGuideAction = (action: 'download' | 'open') => {
+        if (!accountId || !guideProgress?.uploadedFile || guideActionBusy) return;
+        const fileRef = guideProgress.uploadedFile;
+        setGuideActionBusy(true);
+        if (action === 'download') {
+            const matchingUpload = uploadQueue.find(item => item.ownerId === accountId && item.messageId === fileRef.messageId
+                && (item.folderId ?? null) === fileRef.folderId);
+            const filename = matchingUpload?.path.split('\\').join('/').split('/').pop() || `telegram-file-${fileRef.messageId}`;
+            void queueDownload(fileRef.messageId, filename, fileRef.folderId, matchingUpload?.totalBytes)
+                .finally(() => setGuideActionBusy(false));
+            return;
+        }
+        setPendingGuideAction({ ownerId: accountId, file: fileRef, action });
+        setSearchTerm('');
+        setActiveSmartView(null);
+        setActiveFolderId(fileRef.folderId);
+    };
+
+    useEffect(() => {
+        if (!pendingGuideAction) return;
+        if (pendingGuideAction.ownerId !== accountId) {
+            setPendingGuideAction(null);
+            setGuideActionBusy(false);
+            return;
+        }
+        if (activeSmartView !== null || activeFolderId !== pendingGuideAction.file.folderId) return;
+        const file = displayedFiles.find(candidate => candidate.id === pendingGuideAction.file.messageId
+            && sourceFolder(candidate, activeFolderId) === pendingGuideAction.file.folderId);
+        if (!file) return;
+        handlePreview(file, displayedFiles);
+        setPendingGuideAction(null);
+    }, [pendingGuideAction, accountId, activeSmartView, activeFolderId, displayedFiles, queueDownload, handlePreview]);
+
+    useEffect(() => {
+        setPendingGuideAction(null);
+        setGuideActionBusy(false);
+    }, [accountId]);
+
+    const guideRecovery = useMemo(() => {
+        if (!accountId || !guideProgress) return undefined;
+        const issue = [...uploadQueue, ...downloadQueue]
+            .filter(item => item.ownerId === accountId && (item.createdAt ?? 0) >= guideProgress.startedAt)
+            .sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0))
+            .find(item => ['error', 'cancelled', 'waiting_for_network', 'waiting_for_unlock', 'cooldown'].includes(item.status)
+                || (!('filename' in item) && item.status === 'verifying'));
+        if (!issue) return undefined;
+        const category = issue.errorCategory;
+        const recovery: DriveGuideRecovery = issue.status === 'verifying' ? 'verification'
+            : issue.status === 'cooldown' || category === 'rate_limit' || (issue.retryAt ?? 0) > Date.now() ? 'backoff'
+                : issue.status === 'waiting_for_network' || category === 'network' ? 'network'
+                    : issue.status === 'waiting_for_unlock' || category === 'unlock' ? 'unlock'
+                        : category === 'source_missing' ? 'source_missing'
+                            : category === 'storage' ? 'storage'
+                                : category === 'interrupted' ? 'interrupted' : 'other';
+        const localName = !('filename' in issue) ? issue.path.split(/[\\/]/).pop() : issue.filename;
+        return { kind: recovery, retryAt: issue.retryAt, search: recovery === 'interrupted' ? localName : undefined };
+    }, [accountId, guideProgress?.startedAt, uploadQueue, downloadQueue]);
+
+    const dismissFirstFileGuide = () => {
+        if (accountId) updateDriveGuide(accountId, progress => ({ ...progress, dismissed: true }));
+        updateSetting('driveTourSeen', true);
+    };
+
+    const openHelpFromGuide = () => {
+        dismissFirstFileGuide();
+        setShowHelp(true);
+    };
+
+    const openGuideSettings = (tab: SettingsTab) => {
+        setGuideActionBusy(true);
+        setSettingsInitialTab(tab);
+        setShowSettings(true);
+    };
+
+    const openGuideWorkspace = (tab: WorkspaceHubTab, query = '') => {
+        setGuideActionBusy(true);
+        setWorkspaceInitialTab(tab);
+        setWorkspaceInitialQuery(query);
+        setWorkspaceKeys([]);
+    };
+
+    const openGuideTransfers = () => {
+        dismissFirstFileGuide();
+        setTransferCenterOpenRequest(value => value + 1);
+    };
+
+    const handleFirstFileGuideUpload = async () => {
+        if (guideActionBusy) return;
+        setGuideActionBusy(true);
+        try { await handleManualUpload(); }
+        finally { setGuideActionBusy(false); }
+    };
+
+    const resumeFirstFileGuide = () => {
+        if (!accountId) return;
+        updateDriveGuide(accountId, progress => ({ ...progress, dismissed: false }));
+        updateSetting('driveTourSeen', true);
+        setShowHelp(false);
     };
 
     const navigatePreview = useCallback((step: 1 | -1) => {
@@ -733,7 +908,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             old: t('common.old_files'),
             duplicates: t('common.duplicates'),
         } as const)[activeSmartView]
-        : currentFolderName;
+        : sanitizeDisplayName(currentFolderName);
 
     const updateActivityFlag = useCallback(async (file: TelegramFile, flag: 'favorite' | 'pinned') => {
         if (!accountId) return;
@@ -800,20 +975,22 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
 
             <>
                 {showMoveModal && moveRequest && (
-                    <MoveToFolderModal
+                    <LazyFeatureBoundary><LazyMoveToFolderModal
                         folders={folders}
                         fileName={moveFileTarget?.name}
                         onClose={() => setMoveRequest(current => current === moveRequest ? null : current)}
-                        onSelect={targetFolderId => {
+                        canCopy={moveFileTarget?.is_multipart}
+                        onSelect={(targetFolderId, copy) => {
                             if (moveRequest.ownerId !== accountId || !captureMutationScope()()) return;
+                            if (moveRequest.files.some(file => file.is_multipart)) setMoveRequest(null);
                             void handleMoveFiles(moveRequest.files, targetFolderId, () => {
                                 setSelectedIds([]);
                                 setMoveRequest(current => current === moveRequest ? null : current);
-                            });
+                            }, false, copy);
                         }}
                         activeFolderId={sourceFolder(moveRequest.files[0], activeFolderId)}
                         key={`move:${moveRequest.ownerId}`}
-                    />
+                    /></LazyFeatureBoundary>
                 )}
                 {playingFile && (
                     <LazyFeatureBoundary key={`media:${previewFileKey(playingFile)}`}>
@@ -858,6 +1035,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             </>
 
             <Sidebar
+                ownerId={accountId}
                 folders={folders}
                 groups={groups}
                 activeFolderId={activeFolderId}
@@ -897,7 +1075,7 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             />
 
             <section aria-label={currentViewName} className="flex min-w-0 flex-1 flex-col">
-                <div className="desktop-chrome-row justify-end"><button type="button" onClick={() => setWorkspaceKeys([])} className="quiet-control flex h-8 items-center gap-2 px-3 text-ui font-medium text-app-accent hover:bg-app-hover"><Files className="h-4 w-4" />{t('workspace.title')}</button></div>
+                <div className="desktop-chrome-row justify-end"><button type="button" onClick={() => { setWorkspaceInitialTab('library'); setWorkspaceInitialQuery(''); setWorkspaceKeys([]); }} className="quiet-control flex h-8 items-center gap-2 px-3 text-ui font-medium text-app-accent hover:bg-app-hover"><Files className="h-4 w-4" />{t('workspace.title')}</button></div>
                 <TopBar
                     currentFolderName={currentViewName}
                     fileCount={displayedFiles.length}
@@ -977,7 +1155,10 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
                 />
             </section>
 
-            {workspaceKeys !== null && <LazyFeatureBoundary><LazyWorkspaceHub folders={folders} initialKeys={workspaceKeys} onClose={() => setWorkspaceKeys(null)} onOpen={(file, orderedFiles, localPath) => handlePreview(file, orderedFiles, localPath)} onFolder={id => { setWorkspaceKeys(null); setActiveSmartView(null); setActiveFolderId(id); }} /></LazyFeatureBoundary>}
+            {workspaceKeys !== null && <LazyFeatureBoundary><LazyWorkspaceHub folders={folders} initialKeys={workspaceKeys} initialTab={workspaceInitialTab} initialQuery={workspaceInitialQuery}
+                onClose={() => { setWorkspaceKeys(null); setGuideActionBusy(false); }}
+                onOpen={(file, orderedFiles, localPath) => handlePreview(file, orderedFiles, localPath)}
+                onFolder={id => { setWorkspaceKeys(null); setGuideActionBusy(false); setActiveSmartView(null); setActiveFolderId(id); }} /></LazyFeatureBoundary>}
 
             {previewFile && (
                 <LazyFeatureBoundary key={`preview:${previewFileKey(previewFile)}`}>
@@ -1015,49 +1196,77 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             )}
 
 
-            <TransferCenter
-                openRequest={transferCenterOpenRequest}
-                uploads={uploadQueue}
-                downloads={downloadQueue}
-                folders={folders}
-                onClearUploads={clearUploads}
-                onCancelUploads={cancelUploads}
-                onPauseUploads={pauseUploads}
-                onResumeUploads={resumeUploads}
-                onCancelUpload={cancelUploadItem}
-                onRetryUpload={retryUploadItem}
-                onRetryFailedUploads={() => void retryFailedUploads()}
-                retryingFailedUploads={retryingFailedUploads}
-                onClearDownloads={clearDownloads}
-                onCancelDownloads={cancelDownloads}
-                onPauseDownloads={pauseDownloads}
-                onResumeDownloads={resumeDownloads}
-                onCancelDownload={cancelDownloadItem}
-                onRetryDownload={retryDownloadItem}
-            />
+            {transferCenterRequested.current && (
+                <LazyFeatureBoundary nonModal>
+                    <LazyTransferCenter
+                        openRequest={transferCenterOpenRequest}
+                        uploads={uploadQueue}
+                        downloads={downloadQueue}
+                        folders={folders}
+                        onClearUploads={clearUploads}
+                        onCancelUploads={cancelUploads}
+                        onPauseUploads={pauseUploads}
+                        onResumeUploads={resumeUploads}
+                        onCancelUpload={cancelUploadItem}
+                        onRetryUpload={retryUploadItem}
+                        onRetryFailedUploads={() => void retryFailedUploads()}
+                        retryingFailedUploads={retryingFailedUploads}
+                        onClearDownloads={clearDownloads}
+                        onCancelDownloads={cancelDownloads}
+                        onPauseDownloads={pauseDownloads}
+                        onResumeDownloads={resumeDownloads}
+                        onCancelDownload={cancelDownloadItem}
+                        onRetryDownload={retryDownloadItem}
+                    />
+                </LazyFeatureBoundary>
+            )}
 
             {settingsModuleRequested.current && (
                 <LazyFeatureBoundary>
                     <LazySettingsModal
                         ownerId={accountId}
                         isOpen={showSettings}
-                        onClose={() => { setShowSettings(false); setFocusSupporter(false); }}
+                        onClose={() => { setShowSettings(false); setFocusSupporter(false); setGuideActionBusy(false); }}
                         initialTab={settingsInitialTab}
                         focusSupporter={focusSupporter}
                     />
                 </LazyFeatureBoundary>
             )}
 
-            {showShortcuts && <KeyboardShortcutsDialog onClose={() => setShowShortcuts(false)} />}
+            {showShortcuts && <LazyFeatureBoundary><LazyKeyboardShortcutsDialog onClose={() => setShowShortcuts(false)} /></LazyFeatureBoundary>}
 
             {settingsLoaded && supporterStatus.state !== 'loading' && !settings.driveTourSeen && (
-                <DriveConceptTour
-                    onFinish={() => updateSetting('driveTourSeen', true)}
-                    onOpenHelp={() => { updateSetting('driveTourSeen', true); setShowHelp(true); }}
-                />
+                <LazyFeatureBoundary>
+                    <LazyDriveConceptTour
+                        onFinish={() => updateSetting('driveTourSeen', true)}
+                        onSkip={dismissFirstFileGuide}
+                        onOpenHelp={openHelpFromGuide}
+                    />
+                </LazyFeatureBoundary>
             )}
 
-            {showHelp && <LazyFeatureBoundary><LazyHelpCenterDialog onClose={() => setShowHelp(false)} /></LazyFeatureBoundary>}
+            {settingsLoaded && settings.driveTourSeen && accountId && guideProgress && !guideProgress.dismissed && !guideActionBusy && (
+                <LazyFeatureBoundary>
+                    <LazyFirstFileGuide
+                        progress={guideProgress}
+                        recovery={guideRecovery?.kind}
+                        retryAt={guideRecovery?.retryAt}
+                        actionPending={guideActionBusy}
+                        onUpload={handleFirstFileGuideUpload}
+                        onDownload={() => runFirstFileGuideAction('download')}
+                        onOpen={() => runFirstFileGuideAction('open')}
+                        onDismiss={dismissFirstFileGuide}
+                        onHelp={openHelpFromGuide}
+                        onOpenProxySettings={() => openGuideSettings('proxy')}
+                        onOpenEncryptionSettings={() => openGuideSettings('encryption')}
+                        onOpenDeviceStorage={() => openGuideWorkspace('storage')}
+                        onReviewLibrary={() => openGuideWorkspace('library', guideRecovery?.search ?? '')}
+                        onOpenTransfers={openGuideTransfers}
+                    />
+                </LazyFeatureBoundary>
+            )}
+
+            {showHelp && <LazyFeatureBoundary><LazyHelpCenterDialog onClose={() => setShowHelp(false)} onResumeGuide={resumeFirstFileGuide} /></LazyFeatureBoundary>}
 
             {supporterOfferTrigger && (
                 <LazyFeatureBoundary><SupporterOfferDialog
@@ -1093,94 +1302,31 @@ export function Dashboard({ onLogout }: { onLogout: () => void }) {
             )}
 
             {renameFileTarget && (
-                <RenameFileModal
+                <LazyFeatureBoundary><LazyRenameFileModal
                     fileName={renameFileTarget.name}
+                    localOnly={renameKind(renameFileTarget) === 'alias'}
                     onRename={handleRenameSubmit}
                     onClose={() => setRenameRequest(current => current === renameRequest ? null : current)}
-                />
+                /></LazyFeatureBoundary>
             )}
 
-            {/* Bulk Share Results Modal */}
             {bulkShareLinks && (
-                <div
-                    className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm"
-                    onClick={() => setBulkShareLinks(null)}
-                >
-                    <div
-                        className="bg-telegram-surface border border-telegram-border rounded-xl w-[500px] max-h-[70vh] shadow-2xl overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150"
-                        onClick={e => e.stopPropagation()}
-                    >
-                        <div className="p-4 border-b border-telegram-border flex items-center justify-between">
-                            <h3 className="text-telegram-text font-medium flex items-center gap-2">
-                                <Link className="w-5 h-5 text-telegram-primary" />
-                                {i18n.t('common.action_count', { action: i18n.t('files.share_link'), count: bulkShareLinks.length })}
-                            </h3>
-                            <button onClick={() => setBulkShareLinks(null)} className="text-telegram-subtext hover:text-telegram-text">
-                                <X className="w-5 h-5" />
-                            </button>
-                        </div>
-
-                        {bulkShareLoading ? (
-                            <div className="flex flex-col items-center justify-center py-16 space-y-3">
-                                <Loader2 className="w-8 h-8 text-telegram-primary animate-spin" />
-                                <p className="text-sm text-telegram-subtext">{i18n.t('navigation_copy.generating_links')}</p>
-                            </div>
-                        ) : (
-                            <div className="flex-1 overflow-y-auto p-4 space-y-2 min-h-0">
-                                {bulkShareLinks.map(({ file, link }) => {
-                                    const isCopied = bulkShareCopied.has(link);
-                                    return (
-                                        <div
-                                            key={file.id}
-                                            className="p-3 rounded-lg bg-telegram-hover/30 border border-telegram-border/30 space-y-2"
-                                        >
-                                            <p className="text-xs font-semibold text-telegram-text truncate">{file.name}</p>
-                                            <div className="flex gap-2">
-                                                <input
-                                                    type="text"
-                                                    readOnly
-                                                    value={link}
-                                                    className="flex-1 bg-telegram-bg border border-telegram-border rounded-lg px-2.5 py-1.5 text-xs text-telegram-text focus:outline-none select-all truncate"
-                                                />
-                                                <button
-                                                    onClick={() => handleCopyBulkLink(link)}
-                                                    className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-center transition-all flex-shrink-0 ${
-                                                        isCopied
-                                                            ? 'bg-emerald-500 border-emerald-500 text-white'
-                                                            : 'bg-telegram-hover border-telegram-border text-telegram-text hover:bg-white/10'
-                                                    }`}
-                                                >
-                                                    {isCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                                                </button>
-                                                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
-                                                    <button
-                                                        onClick={() => handleNativeShareBulkLink(file, link)}
-                                                        className="px-2.5 py-1.5 rounded-lg bg-telegram-primary/20 hover:bg-telegram-primary/30 text-telegram-primary border border-telegram-primary/30 transition-all flex items-center justify-center flex-shrink-0"
-                                                    >
-                                                        <Share2 className="w-3.5 h-3.5" />
-                                                    </button>
-                                                )}
-                                            </div>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        )}
-
-                        <button
-                            onClick={() => setBulkShareLinks(null)}
-                            className="w-full px-4 py-2.5 border-t border-telegram-border bg-telegram-hover/20 hover:bg-telegram-hover/40 text-telegram-text text-sm font-medium transition-colors"
-                        >
-                            {i18n.t("settings.done")}
-                        </button>
-                    </div>
-                </div>
+                <LazyFeatureBoundary>
+                    <LazyBulkShareResults
+                        links={bulkShareLinks}
+                        loading={bulkShareLoading}
+                        copied={bulkShareCopied}
+                        onClose={() => setBulkShareLinks(null)}
+                        onCopy={handleCopyBulkLink}
+                        onShare={handleNativeShareBulkLink}
+                    />
+                </LazyFeatureBoundary>
             )}
                 <DragOverlay dropAnimation={null}>
                     {internalDrag && internalDrag.ownerId === accountId && (
                         <div className="flex max-w-xs items-center gap-2 rounded-lg border border-app-accent/40 bg-app-surface px-3 py-2 text-sm font-medium text-app-text shadow-2xl">
                             <Files className="h-4 w-4 shrink-0 text-app-accent" />
-                            <span className="truncate">{internalDrag.label}</span>
+                            <span className="truncate"><bdi dir="auto">{sanitizeDisplayName(internalDrag.label)}</bdi></span>
                             {internalDrag.fileIds.length > 1 && (
                                 <span className="rounded-full bg-app-accent px-1.5 py-0.5 text-[10px] font-bold text-app-accent-contrast">
                                     {internalDrag.fileIds.length}

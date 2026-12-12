@@ -12,7 +12,7 @@ Telegram Drive compares three snapshots for every mapping:
 
 The Synced Tree is the safety anchor. A missing remote tree caused by an offline session or network failure is never treated as a set of deletions: reconciliation stops until Telegram can provide a valid remote snapshot. When both the local and remote versions changed since the Synced Tree, Telegram Drive records a conflict instead of overwriting either version.
 
-As an additional guard, a plan that would delete more than half of the Synced Tree is aborted. The files remain untouched, the sync status shows a warning, and the event is written to the sync log.
+As an additional guard, a plan that would delete at least two files and more than half of the Synced Tree is aborted. With deletion propagation enabled, removing the only file in a one-file mapping is allowed. Removing both files in a two-file mapping pauses sync. The files remain untouched, the sync status shows a warning, and the event is written to the sync log.
 
 ## Transfer safety and limits
 
@@ -25,6 +25,7 @@ As an additional guard, a plan that would delete more than half of the Synced Tr
 - Sync transfers run in the same queue as your own transfers. They appear in Transfers with their progress and can be paused or cancelled there; a paused sync transfer holds Folder Sync until it is resumed. An upload larger than 10 MB continues where it stopped after an interruption.
 - A file that sync uploads with vault encryption keeps its folder path inside its encrypted metadata. If the mapping's records are lost (a reinstall, a new device, or a mapping that was removed and added again), sync reads that path with the vault unlocked and recognises the file instead of uploading it again. While those files are being identified the mapping shows that it is waiting and continues by itself. Protected files uploaded before version 4.0 carry no path and are not matched this way.
 - A Telegram path that is not representable on every supported desktop filesystem (for example `CON.txt`, a trailing dot, or `report?.pdf`) is rejected rather than silently renamed.
+- Names are compared using Unicode NFC. Existing local files retain their spelling. If distinct names would overlap on another filesystem, sync records conflicts for every affected path. Rename the conflicting files or folders before choosing which copy to keep.
 - Each Telegram channel can map to only one local folder, and mapped local folders cannot overlap or be nested.
 - Duplicate Telegram messages that resolve to the same relative path pause that pair. Rename or remove the duplicate in Telegram before resuming; the engine never guesses which duplicate should win.
 - A mapping pauses if its channel contains more than 50,000 file-bearing messages. This safety ceiling prevents an incomplete remote scan from being mistaken for mass deletion; split very large archives across channels before mapping them.

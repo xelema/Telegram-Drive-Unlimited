@@ -42,6 +42,8 @@ pub struct ExecutionResult {
     pub message_id: Option<i32>,
     #[serde(default)]
     pub local_hash: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) publication_proof: Option<crate::upload_publication::PublicationProof>,
 }
 
 fn safe_local_path(root: &Path, relative_path: &str) -> Result<PathBuf, String> {
@@ -108,9 +110,71 @@ fn validate_portable_relative_path(relative_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_download_path(root: &Path, relative_path: &str) -> Result<PathBuf, String> {
-    validate_portable_relative_path(relative_path)?;
-    safe_local_path(root, relative_path)
+fn collision(path: &str) -> String {
+    format!("case_collision: Rename the conflicting file or folder before syncing '{path}'")
+}
+
+/// Recover the actual on-disk spelling of each component. Refuse aliases
+/// even on a case-sensitive mount so a mapping stays portable across devices.
+fn mapped_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
+    let mut path = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let key = super::canonical_sync_key(part);
+        if key.contains('/') || !super::is_safe_relative(&key) {
+            return Err(format!("Unsafe sync path: {relative}"));
+        }
+        let folded = key.to_lowercase();
+        let mut found = None;
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        for entry in entries.into_iter().flatten() {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let Some(raw) = name.to_str() else { continue };
+            let other = super::canonical_sync_key(raw);
+            if other.to_lowercase() != folded {
+                continue;
+            }
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if found.is_some()
+                || other != key
+                || kind.is_symlink()
+                || (parts.peek().is_some() && !kind.is_dir())
+                || (parts.peek().is_none() && !kind.is_file())
+            {
+                return Err(collision(relative));
+            }
+            found = Some(name);
+        }
+        if let Some(name) = found {
+            path.push(name);
+        } else {
+            path.push(part);
+            // Some volumes recognize aliases beyond Unicode lowercasing.
+            if path.try_exists().map_err(|e| e.to_string())? {
+                return Err(collision(relative));
+            }
+        }
+    }
+    Ok(path)
+}
+
+async fn resolve_path(root: &Path, relative: &str, download: bool) -> Result<PathBuf, String> {
+    if download {
+        validate_portable_relative_path(relative)?;
+    }
+    let root = root.to_owned();
+    let relative = relative.to_owned();
+    tokio::task::spawn_blocking(move || {
+        safe_local_path(&root, &relative)?;
+        mapped_path(&root, &relative)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn conflict_path(path: &Path) -> PathBuf {
@@ -261,6 +325,7 @@ async fn upload(
                     protect_metadata: Some(true),
                     video_upload_mode: Some("file".to_string()),
                     video_filename_caption: None,
+                    dedup_mode: None,
                     temp_zip_path: None,
                     total_bytes,
                     initial_status: None,
@@ -277,41 +342,48 @@ async fn upload(
         return Ok(UploadedFile {
             message_id,
             protected,
+            publication_proof: job.publication_proof,
         });
     }
 
-    let message_id = with_flood_wait(app, account, || {
-        commands::fs::upload_local_file(
-            path.clone(),
-            Some(pair.channel_id),
-            Some(transfer_id.clone()),
-            protection_mode.clone(),
-            None,
-            Some(true),
-            Some("file".to_string()),
-            None,
-            Some(relative_path.to_string()),
-            app.clone(),
-            app.state::<TelegramState>(),
-            app.state::<Arc<BandwidthManager>>(),
-            app.state::<Arc<NetworkConfig>>(),
-            app.state::<CryptoState>(),
-            app.state::<DbConnection>(),
-            Some(account.owner.to_string()),
-        )
-    })
-    .await?;
+    let (message_id, publication_proof) =
+        crate::upload_publication::capture_proof(with_flood_wait(app, account, || {
+            // Keep the upload state off the stack of every enclosing future
+            // while preserving the account, retry and publication-proof scopes.
+            Box::pin(commands::fs::upload_local_file(
+                commands::fs::LocalUpload {
+                    path: path.clone(),
+                    transfer_id: Some(transfer_id.clone()),
+                    sync_path: Some(relative_path.to_string()),
+                    options: commands::fs::UploadOptions {
+                        folder_id: Some(pair.channel_id),
+                        protection_mode: protection_mode.clone(),
+                        prompt_token: None,
+                        protect_metadata: Some(true),
+                        video_upload_mode: Some("file".to_string()),
+                        video_filename_caption: None,
+                        dedup_mode: None,
+                    },
+                },
+                commands::fs::TransferContext::from_app(app),
+                Some(account.owner.to_string()),
+            ))
+        }))
+        .await;
+    let message_id = message_id?;
     let message_id = message_id
         .parse::<i32>()
         .map_err(|_| "Upload succeeded but Telegram did not return its message id".to_string())?;
     Ok(UploadedFile {
         message_id,
         protected,
+        publication_proof,
     })
 }
 
 struct UploadedFile {
     message_id: i32,
+    publication_proof: Option<crate::upload_publication::PublicationProof>,
     /// The file was uploaded as an encrypted envelope.
     protected: bool,
 }
@@ -430,18 +502,28 @@ async fn verify_remote_precondition(
     account.validate()
 }
 
-#[allow(clippy::too_many_arguments)] // One value per independent input of a download.
+struct SyncDownload<'a> {
+    message_id: i32,
+    relative_path: &'a str,
+    total_bytes: u64,
+    destination: &'a Path,
+    expected_local_hash: Option<&'a str>,
+}
+
 #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_variables))]
 async fn download(
     app: &tauri::AppHandle,
     pair: &SyncPair,
-    message_id: i32,
-    relative_path: &str,
-    total_bytes: u64,
-    destination: &Path,
-    expected_local_hash: Option<&str>,
+    request: SyncDownload<'_>,
     account: &crate::workspace::AccountGuard,
 ) -> Result<String, String> {
+    let SyncDownload {
+        message_id,
+        relative_path,
+        total_bytes,
+        destination,
+        expected_local_hash,
+    } = request;
     account.validate()?;
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent)
@@ -462,6 +544,21 @@ async fn download(
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let queue: Option<()> = None;
     let result = match queue {
+        #[cfg(feature = "native-e2e")]
+        _ if app
+            .try_state::<Arc<super::native_fixture::NativeSyncFixture>>()
+            .is_some()
+            && account.root.join("sync-downloads").is_dir() =>
+        {
+            let remote = account
+                .root
+                .join("sync-downloads")
+                .join(message_id.to_string());
+            match tokio::fs::copy(&remote, &temporary).await {
+                Ok(n) if n == total_bytes => Ok(()),
+                _ => Err("Synthetic Telegram payload missing or incomplete".to_string()),
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Some(queue) => match app.state::<SyncEngine>().subscribe_shutdown() {
             Ok(stop) => queue
@@ -486,6 +583,7 @@ async fn download(
                         protect_metadata: None,
                         video_upload_mode: None,
                         video_filename_caption: None,
+                        dedup_mode: None,
                         temp_zip_path: None,
                         total_bytes: Some(total_bytes),
                         initial_status: None,
@@ -544,14 +642,20 @@ async fn download(
         let _ = tokio::fs::remove_file(&temporary).await;
         return Err(error);
     }
-    atomic_replace(&temporary, destination)
-        .await
-        .map_err(|error| {
-            format!(
-                "Downloaded safely to {} but atomic rename failed: {error}",
-                temporary.display()
-            )
-        })?;
+    let published = publish_checked(
+        Path::new(&pair.local_path),
+        &temporary,
+        destination,
+        expected_local_hash.is_some(),
+        account,
+    )
+    .await;
+    if let Err(error) = published {
+        if error.starts_with(super::planner::COLLISION) {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        return Err(error);
+    }
     Ok(published_hash)
 }
 
@@ -584,52 +688,50 @@ async fn verify_local_precondition(path: &Path, expected_hash: Option<&str>) -> 
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
-async fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    tokio::fs::rename(source, destination).await
-}
-
-#[cfg(target_os = "windows")]
-async fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let source = windows_extended_path(source);
-    let destination = windows_extended_path(destination);
+/// Check again after the transfer. A destination that was absent at plan
+/// time always uses an exclusive rename, including keep-both copies.
+async fn publish_checked(
+    root: &Path,
+    source: &Path,
+    destination: &Path,
+    replace: bool,
+    account: &crate::workspace::AccountGuard,
+) -> Result<(), String> {
+    let root = root.to_owned();
+    let source = source.to_owned();
+    let destination = destination.to_owned();
+    let account = account.clone();
     tokio::task::spawn_blocking(move || {
-        let result = unsafe {
-            windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
-                    | windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let relative = destination
+            .strip_prefix(&root)
+            .map_err(|e| e.to_string())?
+            .to_str()
+            .ok_or("Invalid destination filename")?
+            .replace('\\', "/");
+        if mapped_path(&root, &relative)? != destination {
+            return Err(collision(&relative));
         }
+        account.commit(|| {
+            let moved = if replace {
+                crate::atomic_fs::replace_file_atomic(&source, &destination)
+            } else {
+                commands::download_destination::rename_without_replace(&source, &destination)
+            };
+            moved.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    collision(&relative)
+                } else {
+                    format!(
+                        "Downloaded safely to {} but atomic rename failed: {e}",
+                        source.display()
+                    )
+                }
+            })
+        })
     })
     .await
-    .map_err(std::io::Error::other)?
-}
-
-#[cfg(target_os = "windows")]
-fn windows_extended_path(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = path.as_os_str().encode_wide().collect();
-    const SLASH: u16 = b'\\' as u16;
-    const QUESTION: u16 = b'?' as u16;
-    let mut extended = if path.starts_with(&[SLASH, SLASH, QUESTION, SLASH]) {
-        path
-    } else if path.starts_with(&[SLASH, SLASH]) {
-        "\\\\?\\UNC\\"
-            .encode_utf16()
-            .chain(path.into_iter().skip(2))
-            .collect()
-    } else {
-        "\\\\?\\".encode_utf16().chain(path).collect()
-    };
-    extended.push(0);
-    extended
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn execute(
@@ -644,7 +746,7 @@ pub async fn execute(
     let mut results = Vec::with_capacity(operations.len());
     for operation in operations {
         let path = operation.path().to_string();
-        let action = match &operation {
+        let mut action = match &operation {
             SyncOperation::Upload { .. } => "upload",
             SyncOperation::Download {
                 keep_both: true, ..
@@ -657,6 +759,7 @@ pub async fn execute(
         }
         .to_string();
         let mut uploaded_message_id = None;
+        let mut uploaded_proof = None;
         let mut downloaded_hash = None;
         let precondition = account.validate().and_then(|_| {
             if *app.state::<SyncEngine>().subscribe_shutdown()?.borrow() {
@@ -671,7 +774,7 @@ pub async fn execute(
                 SyncOperation::Upload { local, .. } => {
                     match validate_upload_size(local.file_size) {
                         Err(error) => Err(error),
-                        Ok(()) => match safe_local_path(root, &path) {
+                        Ok(()) => match safe_local_path(root, &local.relative_path) {
                             Ok(local_path) if local_path.is_file() => {
                                 match tokio::fs::metadata(&local_path).await {
                                     Err(error) => Err(error.to_string()),
@@ -691,6 +794,7 @@ pub async fn execute(
                                                 Ok(UploadedFile {
                                                     message_id,
                                                     protected,
+                                                    publication_proof,
                                                 }) => {
                                                     let verify_path = local_path.clone();
                                                     let current_hash =
@@ -719,6 +823,7 @@ pub async fn execute(
                                                             Ok(()) => {
                                                                 uploaded_message_id =
                                                                     Some(message_id);
+                                                                uploaded_proof = publication_proof;
                                                                 // Recorded now, not after
                                                                 // the whole batch: if the
                                                                 // engine stops before then,
@@ -727,8 +832,12 @@ pub async fn execute(
                                                                 // this file.
                                                                 if let Err(error) =
                                                                     super::journal_upload(
-                                                                        db, pair.id, &path, &local,
+                                                                        db,
+                                                                        pair.id,
+                                                                        &path,
+                                                                        &local,
                                                                         message_id,
+                                                                        uploaded_proof.as_ref(),
                                                                     )
                                                                     .await
                                                                 {
@@ -746,7 +855,7 @@ pub async fn execute(
                                                         Some(pair.channel_id),
                                                         path.clone(),
                                                         app.state::<TelegramState>(),
-                                                        app.state::<DbConnection>(),
+                                                        Some(false),
                                                         app.clone(),
                                                         Some(account.owner.to_string()),
                                                     )).await.map(|_| ())
@@ -775,7 +884,7 @@ pub async fn execute(
                     ..
                 } => match remote.message_id {
                     None => Err("Remote file has no Telegram message id".to_string()),
-                    Some(message_id) => match safe_download_path(root, &path) {
+                    Some(message_id) => match resolve_path(root, &path, true).await {
                         Ok(destination) => {
                             let destination = if keep_both {
                                 conflict_path(&destination)
@@ -790,11 +899,13 @@ pub async fn execute(
                             download(
                                 app,
                                 pair,
-                                message_id,
-                                &path,
-                                remote.file_size,
-                                &destination,
-                                expected_hash,
+                                SyncDownload {
+                                    message_id,
+                                    relative_path: &path,
+                                    total_bytes: remote.file_size,
+                                    destination: &destination,
+                                    expected_local_hash: expected_hash,
+                                },
                                 account,
                             )
                             .await
@@ -810,7 +921,7 @@ pub async fn execute(
                 SyncOperation::DeleteLocal {
                     expected_local_hash,
                     ..
-                } => match safe_local_path(root, &path) {
+                } => match resolve_path(root, &path, false).await {
                     Ok(local) => {
                         match verify_local_precondition(&local, Some(&expected_local_hash)).await {
                             Ok(()) => match account.validate() {
@@ -842,6 +953,10 @@ pub async fn execute(
                         Err(error) => Err(error),
                     }
                 }
+                SyncOperation::Conflict {
+                    reason: Some(super::planner::COLLISION),
+                    ..
+                } => Err(collision(&path)),
                 SyncOperation::Conflict { .. } => {
                     Err("Conflict requires user resolution".to_string())
                 }
@@ -852,6 +967,12 @@ pub async fn execute(
             Ok(()) => (true, None),
             Err(error) => (false, Some(error)),
         };
+        if detail
+            .as_deref()
+            .is_some_and(|s| s.starts_with(super::planner::COLLISION))
+        {
+            action = "conflict".into();
+        }
         log_sync(
             db.clone(),
             Some(pair.id),
@@ -867,6 +988,7 @@ pub async fn execute(
             detail,
             message_id: uploaded_message_id,
             local_hash: downloaded_hash,
+            publication_proof: uploaded_proof,
         };
         let _ = app.emit("sync-operation", &result);
         results.push(result);

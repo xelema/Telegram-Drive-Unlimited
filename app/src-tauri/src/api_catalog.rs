@@ -11,7 +11,10 @@ use jiff::{fmt::temporal::DateTimePrinter, Timestamp};
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,10 @@ const CATALOG_TTL: Duration = Duration::from_secs(240);
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ApiFile {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_multipart: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_count: Option<usize>,
     pub id: i64,
     pub folder_id: Option<i64>,
     pub name: String,
@@ -39,6 +46,8 @@ pub struct ApiFile {
     /// The uploaded document's own name, which a rename does not change.
     #[serde(skip)]
     pub document_name: String,
+    #[serde(skip)]
+    pub(crate) document_id: Option<i64>,
     /// A document or photo, as opposed to another kind of message media.
     #[serde(skip)]
     pub is_document: bool,
@@ -66,6 +75,9 @@ pub fn parse_time(value: &str) -> Option<i64> {
 }
 
 pub fn file_from_message(message: &Message, folder_id: Option<i64>) -> Option<ApiFile> {
+    if crate::multipart::kind(message) != crate::multipart::Kind::Ordinary {
+        return None;
+    }
     let media = message.media()?;
     let size = media_size(&media);
     let caption = message.text();
@@ -94,6 +106,8 @@ pub fn file_from_message(message: &Message, folder_id: Option<i64>) -> Option<Ap
         _ => ("Unknown".to_string(), None, "Unknown".to_string(), false),
     };
     Some(ApiFile {
+        is_multipart: false,
+        part_count: None,
         id: i64::from(message.id()),
         folder_id,
         encrypted: is_document
@@ -104,7 +118,45 @@ pub fn file_from_message(message: &Message, folder_id: Option<i64>) -> Option<Ap
         created_at: rfc3339(message.date().timestamp()),
         timestamp: message.date().timestamp(),
         document_name,
+        document_id: crate::workspace::content_hash::plaintext_document_id(&media, caption),
         is_document,
+    })
+}
+
+pub(crate) async fn logical_file(
+    account: &AccountGuard,
+    client: &grammers_client::Client,
+    message: &Message,
+    folder_id: Option<i64>,
+) -> Option<ApiFile> {
+    if crate::multipart::kind(message) != crate::multipart::Kind::Manifest {
+        return file_from_message(message, folder_id);
+    }
+    // HTTP clients do not have a vault credential. Never merge an unlocked
+    // desktop row into this catalog, even while the desktop is unlocked.
+    let file = crate::multipart::presentation::metadata(
+        account,
+        client,
+        folder_id,
+        message,
+        None,
+        (false, false),
+    )
+    .await;
+    Some(ApiFile {
+        id: file.id,
+        folder_id,
+        name: file.name.clone(),
+        document_name: file.name,
+        size: file.size,
+        mime_type: file.mime_type,
+        encrypted: file.encryption_state != "plain",
+        created_at: rfc3339(message.date().timestamp()),
+        timestamp: message.date().timestamp(),
+        document_id: None,
+        is_document: true,
+        is_multipart: true,
+        part_count: file.part_count,
     })
 }
 
@@ -130,14 +182,82 @@ pub enum CatalogError {
     Remote(String),
 }
 
+fn inventory_error(error: String) -> CatalogError {
+    if error.contains("ACCOUNT_") {
+        CatalogError::Account(error)
+    } else {
+        CatalogError::Remote(error)
+    }
+}
+
 struct Cached<T> {
     scope: Option<AccountGuard>,
     value: T,
     expires: Instant,
 }
 
+/// A bounded stream of changes for active directory indexes. Publishers
+/// never acquire an index lock. A reader that misses updates must rebuild.
+pub(crate) enum Invalidation {
+    Folders,
+    Files(AccountGuard, Option<i64>, Vec<i32>),
+}
+
+struct Observers {
+    generation: Arc<AtomicU64>,
+    sender: tokio::sync::broadcast::Sender<Arc<Invalidation>>,
+}
+
+pub(crate) struct Subscription {
+    generation: Arc<AtomicU64>,
+    observed: u64,
+    receiver: tokio::sync::broadcast::Receiver<Arc<Invalidation>>,
+}
+
+impl Subscription {
+    pub(crate) fn updates(&mut self) -> Option<Vec<Arc<Invalidation>>> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let now = self.generation.load(Ordering::Acquire);
+        let mut updates = Vec::new();
+        if now != self.observed {
+            self.observed = now;
+            loop {
+                match self.receiver.try_recv() {
+                    Ok(update) => updates.push(update),
+                    Err(TryRecvError::Empty) => break,
+                    Err(_) => return None,
+                }
+            }
+        }
+        Some(updates)
+    }
+}
+
+pub(crate) fn subscribe(account: &AccountGuard) -> Subscription {
+    let mut catalog = catalog();
+    catalog
+        .observers
+        .retain(|_, o| o.sender.receiver_count() > 0);
+    let observers = catalog
+        .observers
+        .entry(account.owner)
+        .or_insert_with(|| Observers {
+            generation: Arc::default(),
+            sender: tokio::sync::broadcast::channel(64).0,
+        });
+    Subscription {
+        generation: observers.generation.clone(),
+        observed: observers.generation.load(Ordering::Acquire),
+        receiver: observers.sender.subscribe(),
+    }
+}
+
 #[derive(Default)]
 struct Catalog {
+    observers: HashMap<i64, Observers>,
+    // For the mutation journey only. Simulated Telegram state survives cache eviction.
+    #[cfg(feature = "native-e2e")]
+    mutable_remote: Option<(AccountGuard, Listing)>,
     folders: HashMap<i64, Cached<Arc<Vec<Folder>>>>,
     listings: HashMap<(i64, Option<i64>), Cached<Listing>>,
 }
@@ -148,17 +268,38 @@ fn catalog() -> std::sync::MutexGuard<'static, Catalog> {
     CATALOG.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Forget every walk kept for `owner`. Call after any change made through the
-/// API so the next request sees it.
+/// Explicit REST refresh also forces the underlying inventory to reconcile.
 pub fn invalidate(owner: i64) {
     crate::file_inventory::invalidate(owner);
-    invalidate_cached(owner);
+    publish_invalidation(owner, Invalidation::Folders);
 }
-/// Clear REST transport snapshots without dirtying unrelated file inventories.
-pub fn invalidate_cached(owner: i64) {
+
+/// Invalidate after publication, preserving other folders and accounts.
+/// i64::MIN is the inventory's folder-directory scope, distinct from home.
+pub(crate) fn invalidate_scope(account: &AccountGuard, folder: Option<i64>, ids: &[i32]) {
+    let event = if folder == Some(i64::MIN) {
+        Invalidation::Folders
+    } else {
+        Invalidation::Files(account.clone(), folder, ids.to_vec())
+    };
+    publish_invalidation(account.owner, event);
+}
+
+fn publish_invalidation(owner: i64, event: Invalidation) {
     let mut catalog = catalog();
-    catalog.folders.remove(&owner);
-    catalog.listings.retain(|(account, _), _| *account != owner);
+    match &event {
+        Invalidation::Folders => {
+            catalog.folders.remove(&owner);
+            catalog.listings.retain(|(account, _), _| *account != owner);
+        }
+        Invalidation::Files(_, folder, _) => {
+            catalog.listings.remove(&(owner, *folder));
+        }
+    }
+    if let Some(observers) = catalog.observers.get(&owner) {
+        let _ = observers.sender.send(Arc::new(event));
+        observers.generation.fetch_add(1, Ordering::Release);
+    }
 }
 
 fn cached_folders(account: &AccountGuard) -> Option<Arc<Vec<Folder>>> {
@@ -178,13 +319,19 @@ fn cached_folders(account: &AccountGuard) -> Option<Arc<Vec<Folder>>> {
 }
 
 #[cfg(feature = "native-e2e")]
-fn cached_listing(owner: i64, folder: Option<i64>) -> Option<Listing> {
+fn cached_listing(account: &AccountGuard, folder: Option<i64>) -> Option<Listing> {
     let mut catalog = catalog();
     let now = Instant::now();
     catalog.listings.retain(|_, cached| cached.expires > now);
     catalog
         .listings
-        .get(&(owner, folder))
+        .get(&(account.owner, folder))
+        .filter(|cached| {
+            cached
+                .scope
+                .as_ref()
+                .is_none_or(|scope| scope.same_session(account))
+        })
         .map(|cached| cached.value.clone())
 }
 
@@ -254,13 +401,13 @@ pub async fn discover_folders(
     let guard = account.clone();
     let legacy = tokio::task::spawn_blocking(move || {
         guard.validate()?;
-        let marker = std::fs::read_to_string(guard.root.join("folder-layout.owner"))
+        let path = crate::profiles::shares_db_path_for_owner(&guard.root, guard.owner)?;
+        let marker = std::fs::read_to_string(path.with_file_name("folder-layout.owner"))
             .ok()
             .and_then(|value| value.trim().parse::<i64>().ok());
         if marker != Some(guard.owner) {
             return Ok::<_, String>(Vec::new());
         }
-        let path = guard.root.join("shares.db");
         if !path.is_file() {
             return Ok(Vec::new());
         }
@@ -310,8 +457,11 @@ pub async fn folders(
     account: &AccountGuard,
     state: &TelegramState,
 ) -> Result<Arc<Vec<Folder>>, CatalogError> {
-    account.validate().map_err(CatalogError::Account)?;
-    if let Some(cached) = cached_folders(account) {
+    let ticket = crate::file_inventory::RevisionTicket::capture(account);
+    if let Some(cached) = ticket
+        .with(account, || Ok(cached_folders(account)))
+        .map_err(inventory_error)?
+    {
         return Ok(cached);
     }
     let client = client(account, state).await?;
@@ -330,14 +480,19 @@ pub async fn folders(
     );
     account.validate().map_err(CatalogError::Account)?;
     let folders = Arc::new(folders);
-    catalog().folders.insert(
-        account.owner,
-        Cached {
-            scope: Some(account.clone()),
-            value: folders.clone(),
-            expires: Instant::now() + CATALOG_TTL,
-        },
-    );
+    ticket
+        .with(account, || {
+            catalog().folders.insert(
+                account.owner,
+                Cached {
+                    scope: Some(account.clone()),
+                    value: folders.clone(),
+                    expires: Instant::now() + CATALOG_TTL,
+                },
+            );
+            Ok(())
+        })
+        .map_err(inventory_error)?;
     Ok(folders)
 }
 
@@ -349,7 +504,8 @@ pub async fn listing(
 ) -> Result<Listing, CatalogError> {
     account.validate().map_err(CatalogError::Account)?;
     #[cfg(feature = "native-e2e")]
-    if let Some(cached) = cached_listing(account.owner, folder) {
+    if let Some(cached) = cached_listing(account, folder).or_else(|| fixture_walk(account, folder))
+    {
         return Ok(cached);
     }
     if state.client.lock().await.is_none() {
@@ -357,22 +513,20 @@ pub async fn listing(
     }
     let messages = crate::file_inventory::messages(account, state, folder)
         .await
-        .map_err(|error| {
-            if error.contains("ACCOUNT_") {
-                CatalogError::Account(error)
-            } else {
-                CatalogError::Remote(error)
-            }
-        })?;
-    let files = messages
-        .rows
-        .iter()
-        .filter_map(|message| file_from_message(message, folder))
-        .collect();
-    messages
-        .ticket
-        .validate(account)
-        .map_err(CatalogError::Account)?;
+        .map_err(inventory_error)?;
+    let client = state
+        .client
+        .lock()
+        .await
+        .clone()
+        .ok_or(CatalogError::NotConnected)?;
+    let mut files = Vec::with_capacity(messages.rows.len());
+    for message in messages.rows.iter() {
+        if let Some(row) = logical_file(account, &client, message, folder).await {
+            files.push(row);
+        }
+    }
+    messages.ticket.validate(account).map_err(inventory_error)?;
     let complete = messages.complete;
     let listing = Listing {
         files: Arc::new(files),
@@ -412,6 +566,67 @@ static FIXTURE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 #[cfg(feature = "native-e2e")]
 pub(crate) fn fixture_revision() -> u64 {
     FIXTURE_REVISION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(feature = "native-e2e")]
+pub(crate) fn fixture_allow_mutations(account: AccountGuard) -> Result<(), String> {
+    let mut catalog = catalog();
+    let rows = catalog
+        .listings
+        .get(&(account.owner, None))
+        .ok_or("Missing Saved Messages fixture")?
+        .value
+        .clone();
+    catalog.mutable_remote = Some((account, rows));
+    Ok(())
+}
+
+#[cfg(feature = "native-e2e")]
+pub(crate) fn fixture_mutation(
+    account: &AccountGuard,
+    folder: Option<i64>,
+    message: i32,
+    name: Option<&str>,
+) -> Result<bool, String> {
+    let mut catalog = catalog();
+    let Some((scope, rows)) = &mut catalog.mutable_remote else {
+        return Ok(false);
+    };
+    if !scope.same_session(account) || folder.is_some() {
+        return Err("Unexpected fixture account or folder".into());
+    }
+    // Copy on write isolates the remote edit from snapshots retained by both
+    // listeners. Deliberately leave FIXTURE_REVISION unchanged.
+    let files = Arc::make_mut(&mut rows.files);
+    let index = files
+        .iter()
+        .position(|file| file.id == i64::from(message) && !file.encrypted)
+        .ok_or("Expected a plaintext fixture message")?;
+    if let Some(name) = name {
+        files[index].name = name.to_owned();
+    } else {
+        files.remove(index);
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "native-e2e")]
+fn fixture_walk(account: &AccountGuard, folder: Option<i64>) -> Option<Listing> {
+    let mut catalog = catalog();
+    let (scope, rows) = catalog.mutable_remote.as_ref()?;
+    if folder.is_some() || !scope.same_session(account) {
+        return None;
+    }
+    let value = rows.clone();
+    catalog.listings.insert(
+        (account.owner, folder),
+        Cached {
+            scope: Some(account.clone()),
+            value: value.clone(),
+            expires: Instant::now() + CATALOG_TTL,
+        },
+    );
+    Some(value)
 }
 
 /// Stand-in for the Telegram walk in native journeys: the folders and files an

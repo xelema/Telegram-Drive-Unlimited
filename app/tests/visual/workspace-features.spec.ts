@@ -1,7 +1,54 @@
 import { expect, test, type Page } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
-async function fixture(page: Page, mode: 'hub' | 'gallery', pageSize = 256) {
-    await page.addInitScript(({ pageSize }) => {
+async function measureSearchRss(page: Page) {
+    const browser = page.context().browser();
+    if (!browser || browser.browserType().name() !== 'chromium' || process.platform !== 'darwin') {
+        throw new Error('Search RSS measurement requires local Chromium on macOS');
+    }
+    const session = await browser.newBrowserCDPSession();
+    const run = promisify(execFile);
+    const samples: {elapsedMs: number, bytes: number, processes: number}[] = [];
+    const started = performance.now();
+    async function sample() {
+        const { processInfo } = await session.send('SystemInfo.getProcessInfo');
+        const ids = [...new Set(processInfo.map(entry => entry.id))];
+        const { stdout } = await run('/bin/ps', ['-o', 'rss=', '-p', ids.join(',')]);
+        const sizes = stdout.trim().split(/\s+/).map(Number);
+        if (!sizes.length || sizes.some(size => !Number.isSafeInteger(size) || size <= 0)) {
+            throw new Error('Chromium RSS unavailable');
+        }
+        samples.push({elapsedMs: Math.round(performance.now() - started),
+            bytes: sizes.reduce((total, kib) => total + kib, 0) * 1024, processes: sizes.length});
+    }
+    await sample();
+    let active = true;
+    let samplingError: unknown;
+    const periodic = (async () => {
+        while (active) {
+            await new Promise(resolve => setTimeout(resolve, 100));
+            if (active) await sample();
+        }
+    })().catch(error => { samplingError = error; });
+    return async () => {
+        active = false;
+        try {
+            await periodic;
+            if (samplingError) throw samplingError;
+            await sample();
+        } finally {
+            await session.detach();
+        }
+        return {browserVersion: browser.version(), samples,
+            sampledPeakBytes: Math.max(...samples.map(entry => entry.bytes))};
+    };
+}
+
+
+async function fixture(page: Page, mode: 'hub' | 'gallery', pageSize = 256, searchPageSize = 256) {
+    await page.addInitScript(({ pageSize, searchPageSize }) => {
         const oneDay = 86_400_000;
         const file = (id: number, folder: number | null, name: string) => ({
             id, folder_id: folder, key: `${folder ?? 'saved'}:${id}`, name,
@@ -9,11 +56,24 @@ async function fixture(page: Page, mode: 'hub' | 'gallery', pageSize = 256) {
             folderName: folder === null ? 'Saved Messages' : 'Travel', tags: ['Work', 'Receipt'], collectionIds: [],
             mime_type: 'image/jpeg', file_ext: 'jpg', encryption_state: 'plain', is_favorite: folder === null,
         });
+        let nextId = 1;
+        const callbacks = new Map<number, (value: unknown) => void>();
+        const listeners = new Map<number, { event: string; handler: number }>();
         const initial = { ownerId: '1', collections: [], searches: [], scans: [], files: [file(42, null, 'Saved photo.jpg'), file(42, 9, 'Travel photo.jpg'), { ...file(7, 9, 'Invoice.pdf'), mime_type: 'application/pdf', file_ext: 'pdf' }] };
         const state = {
             snapshot: JSON.parse(localStorage.getItem('workspace-ui-test') || JSON.stringify(initial)),
             liveFiles: [] as any[],
             calls: [] as { command: string; args: any }[],
+            delayNextSearchPage: false,
+            searchLatencyMs: 0,
+            pendingSearchPages: 0,
+            holdPage: false,
+            releasePage: undefined as (() => void) | undefined,
+            emit(event: string) {
+                for (const [id, listener] of listeners) {
+                    if (listener.event === event) callbacks.get(listener.handler)?.({event, id, payload:null});
+                }
+            },
             galleryFiles: Array.from({ length: 5000 }, (_, index) => ({
                 ...file(index % 2500 + 1, index < 2500 ? null : 9, `Photo ${String(index).padStart(5, '0')}.jpg`),
                 created_at: new Date(Date.UTC(2026, 8 - Math.floor(index / 500), 15, 12)).toISOString(),
@@ -36,24 +96,42 @@ async function fixture(page: Page, mode: 'hub' | 'gallery', pageSize = 256) {
             __TAURI_OS_PLUGIN_INTERNALS__: { os_type: 'macos', platform: 'macos', arch: 'aarch64', version: '15', family: 'unix' },
             __TAURI_INTERNALS__: {
                 metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+                transformCallback(callback: (value: unknown) => void) { const id = nextId++; callbacks.set(id, callback); return id; },
+                unregisterCallback: (id: number) => callbacks.delete(id),
                 convertFileSrc: (path: string) => path,
                 invoke: async (command: string, args: any = {}) => {
                     state.calls.push({ command, args });
+                    if (command === 'plugin:event|listen') { const id = nextId++; listeners.set(id, {event:args.event,handler:args.handler}); return id; }
+                    if (command === 'plugin:event|unlisten') { listeners.delete(args.eventId); return; }
                     if (command === 'plugin:store|load') return 'settings';
                     if (command === 'plugin:store|get') return [undefined, false];
                     if (command.startsWith('plugin:store|')) return;
-                    if (command === 'cmd_workspace_account') return '1';
+                    if (command === 'cmd_workspace_account') return state.snapshot.ownerId;
                     if (command === 'cmd_workspace_asset') return image;
                     if (command === 'cmd_workspace_cancel_asset') return;
                     if (command === 'cmd_workspace_index') { state.snapshot.files=[...state.snapshot.files,...state.liveFiles.filter(file=>args.folderIds.includes(file.folder_id))];state.liveFiles=[];return pageReply(); }
                     if (command === 'cmd_workspace_read') return pageReply(args.cursor);
                     if (command === 'cmd_search_local') {
+                        if (state.searchLatencyMs) await new Promise(resolve => setTimeout(resolve, state.searchLatencyMs));
                         const query=args.query;
                         const files=[...state.snapshot.files,...state.liveFiles].filter((file:any)=>(!query.query || file.name.toLowerCase().includes(query.query.toLowerCase()))
                             && (!query.folderKey || query.folderKey===String(file.folder_id??'saved')) && (!query.collectionId || file.collectionIds.includes(query.collectionId))
                             && (!query.favoritesOnly || file.is_favorite) && (query.tags??[]).every((tag:string)=>file.tags.some((value:string)=>value.toLowerCase()===tag.toLowerCase()))
                             && (!query.type || query.type==='all' || (query.type==='image'?file.file_ext==='jpg':query.type==='document'?file.file_ext==='pdf':false)));
-                        return {files:structuredClone(files.slice(query.offset??0,(query.offset??0)+(query.limit??256))),total:files.length,indexId:'fixture',nextOffset:null,indexed:true,complete:true,offline:false};
+                        if ((query.offset ?? 0) > 0 && state.holdPage) {
+                            state.holdPage = false;
+                            await new Promise<void>(resolve => { state.releasePage = resolve; });
+                        }
+                        if ((query.offset ?? 0) > 0 && state.delayNextSearchPage) {
+                            state.delayNextSearchPage = false;
+                            state.pendingSearchPages++;
+                            await new Promise(resolve => setTimeout(resolve, 200));
+                            state.pendingSearchPages--;
+                        }
+                        const offset = query.offset ?? 0;
+                        const page = structuredClone(files.slice(offset, offset + Math.min(query.limit ?? 256, searchPageSize)));
+                        const nextOffset = offset + page.length < files.length ? offset + page.length : null;
+                        return {files:page,total:files.length,indexId:'fixture',nextOffset,indexed:true,complete:true,offline:false};
                     }
 
                     if (command === 'cmd_workspace_mutate') {
@@ -80,7 +158,7 @@ async function fixture(page: Page, mode: 'hub' | 'gallery', pageSize = 256) {
                 },
             },
         });
-    }, { pageSize });
+    }, { pageSize, searchPageSize });
     await page.route('**/__workspace_browser**', route => route.fulfill({
         contentType: 'text/html', body: '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1" /></head><body><div id="workspace-browser-fixture"></div><script type="module">import RefreshRuntime from "/@react-refresh";RefreshRuntime.injectIntoGlobalHook(window);window.$RefreshReg$=()=>{};window.$RefreshSig$=()=>(type)=>type;window.__vite_plugin_react_preamble_installed__=true;</script><script type="module" src="/src/components/dev/WorkspaceBrowserFixture.tsx"></script></body></html>',
     }));
@@ -246,4 +324,192 @@ test('a live-only search result remains selectable and opens its slideshow', asy
     await expect.poll(()=>page.evaluate(()=>(window as any).__workspaceTest.calls.filter((call:any)=>call.command==='cmd_workspace_index').length)).toBe(1);
     expect(await page.evaluate(()=>(window as any).__workspaceTest.calls.find((call:any)=>call.command==='cmd_workspace_index').args.folderIds)).toEqual([9]);
 
+});
+
+test('workspace search loads matching pages on demand, keeps selection, and rejects a stale page', async ({ page }) => {
+    await fixture(page, 'hub', 256, 1);
+    const search = page.getByRole('searchbox');
+    await search.fill('photo');
+    await expect(page.getByRole('button', { name: 'Open Saved photo.jpg', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Open Travel photo.jpg', exact: true })).toHaveCount(0);
+    const more = page.getByRole('button', { name: 'Show more files', exact: true });
+    await expect(more).toBeVisible();
+    await page.getByRole('button', { name: 'Select Saved photo.jpg', exact: true }).click();
+
+    await page.evaluate(() => { (window as any).__workspaceTest.delayNextSearchPage = true; });
+    await more.click();
+    await expect.poll(() => page.evaluate(() => (window as any).__workspaceTest.pendingSearchPages)).toBe(1);
+    await search.fill('Invoice');
+    await expect(page.getByRole('button', { name: 'Open Invoice.pdf', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Show more files', exact: true })).toHaveCount(0);
+    await expect(page.getByText('1 file selected', { exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => (window as any).__workspaceTest.pendingSearchPages)).toBe(0);
+    await expect(page.getByRole('button', { name: 'Open Travel photo.jpg', exact: true })).toHaveCount(0);
+
+    const searchCalls = await page.evaluate(() => (window as any).__workspaceTest.calls.filter((call: any) => call.command === 'cmd_search_local'));
+    expect(searchCalls.some((call: any) => call.args.query.offset === 0)).toBe(true);
+    expect(searchCalls.some((call: any) => call.args.query.offset === 1)).toBe(true);
+});
+
+test('bulk tagging applies to the displayed selection when a live search match leaves the result', async ({ page }) => {
+    await fixture(page, 'hub');
+    await page.getByRole('button', { name: 'Select Saved photo.jpg', exact: true }).click();
+    await page.evaluate(() => {
+        const state = (window as any).__workspaceTest;
+        state.liveFiles = [{ ...state.snapshot.files[0], folder_id: 9, id: 99, key: '9:99', name: 'Live photo.jpg' }];
+    });
+    const search = page.getByRole('searchbox');
+    await search.fill('Live');
+    await page.getByRole('button', { name: 'Select Live photo.jpg', exact: true }).click();
+    await expect(page.getByText('2 files selected', { exact: true })).toBeVisible();
+    await search.fill('Invoice');
+    await expect(page.getByRole('button', { name: 'Open Invoice.pdf', exact: true })).toBeVisible();
+    await expect(page.getByText('1 file selected', { exact: true })).toBeVisible();
+    await page.getByText('1 file selected', { exact: true }).click();
+    await expect(page.locator('details[open] li')).toHaveText(['Saved photo.jpg']);
+    await page.getByLabel('Tag name', { exact: true }).fill('Reviewed');
+    await page.getByRole('button', { name: 'Add tag', exact: true }).click();
+    const keys = await page.evaluate(() => {
+        const state = (window as any).__workspaceTest;
+        return state.calls.findLast((call: any) => call.args?.mutation?.type === 'tag')?.args.mutation.keys;
+    });
+    expect(keys).toEqual(['saved:42']);
+});
+
+test('the first matching library item becomes visible in a controlled large search', async ({ page }, testInfo) => {
+    const files = Number(process.env.TD_WORKSPACE_MEASURE_FILES || 10000);
+    if (![10000, 50000, 50001].includes(files)) throw new Error('Unsupported synthetic corpus size');
+    await fixture(page, 'hub');
+    await page.evaluate(count => {
+        const state = (window as any).__workspaceTest;
+        const example = state.snapshot.files[0];
+        state.liveFiles = Array.from({length: Math.min(50000, count)}, (_, index) => ({
+            ...example, key: '9:' + (1000 + index), id: 1000 + index, folder_id: 9,
+            name: 'Measure ' + String(index + 1).padStart(6, '0') + '.jpg',
+        }));
+        state.searchLatencyMs = 20;
+    }, files);
+    const finishRss = process.env.TD_WORKSPACE_MEASURE_RSS === '1' ? await measureSearchRss(page) : null;
+    let evidence;
+    let rss;
+    try {
+        const started = await page.evaluate(() => performance.now());
+        await page.getByRole('searchbox').fill('Measure');
+        await expect(page.getByRole('button', {name:'Open Measure 000001.jpg', exact:true})).toBeVisible({timeout:45_000});
+        evidence = await page.evaluate(start => {
+            const state = (window as any).__workspaceTest;
+            return {visibleMs:performance.now() - start,
+                searchCalls:state.calls.filter((c: any) => c.command === 'cmd_search_local' && c.args.query.query === 'Measure').length};
+        }, started);
+    } finally {
+        rss = finishRss ? await finishRss() : undefined;
+    }
+    const path = testInfo.outputPath('workspace-first-visible.json');
+    await writeFile(path, JSON.stringify({files, fixturePageLatencyMs:20, ...evidence, rss}, null, 2));
+    await testInfo.attach('workspace-first-visible', {path, contentType:'application/json'});
+});
+
+test('vault locking clears protected names from pending pages and another account can reuse the same file identity', async ({ page }) => {
+    await fixture(page, 'hub', 256, 1);
+    await page.evaluate(() => {
+        const state = (window as any).__workspaceTest;
+        state.liveFiles = [41,42].map(id => ({...state.snapshot.files[0], folder_id:99, id, key:'99:'+id,
+            name:'Vault-only '+id+'.jpg', encryption_state:'encrypted_unlocked'}));
+    });
+    const search = page.getByRole('searchbox');
+    await search.fill('Vault-only');
+    await page.getByRole('button', {name:'Select Vault-only 41.jpg',exact:true}).click();
+    await page.evaluate(() => { (window as any).__workspaceTest.holdPage = true; });
+    await page.getByRole('button',{name:'Show more files',exact:true}).click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__workspaceTest.releasePage)).toBe('function');
+    await page.evaluate(() => {
+        const state = (window as any).__workspaceTest;
+        state.liveFiles = [];
+        state.emit('vault-locked');
+    });
+    await expect(page.getByRole('button',{name:'Open Vault-only 41.jpg',exact:true})).toHaveCount(0);
+    await page.evaluate(() => {
+        const state = (window as any).__workspaceTest;
+        const newFile = {...state.snapshot.files[0], folder_id:99, id:41, key:'99:41', name:'Second owner.jpg'};
+        state.snapshot = {...state.snapshot,ownerId:'2',files:[newFile]};
+        document.dispatchEvent(new Event('visibilitychange'));
+        state.releasePage();
+    });
+    await search.fill('Second owner');
+    await expect(page.getByRole('button',{name:'Open Second owner.jpg',exact:true})).toBeVisible();
+    await expect(page.getByText('1 file selected',{exact:true})).toHaveCount(0);
+    await expect(page.getByRole('button',{name:/Vault-only/})).toHaveCount(0);
+});
+
+test('export shows numbered selections, verifies the direct copy and cancels the chosen pack operation', async ({ page }) => {
+    await fixture(page, 'hub');
+    await page.getByRole('button', { name: 'Select Saved photo.jpg', exact: true }).click();
+    await page.evaluate(() => {
+        const host = window as any;
+        const original = host.__TAURI_INTERNALS__.invoke;
+        const state = host.__workspaceTest;
+        const source = state.snapshot.files[0];
+        const files = Array.from({ length: 52 }, (_, index) => ({
+            file: {
+                ...source, id: index + 1, key: 'saved:' + (index + 1),
+                name: index < 2 ? 'duplicate.jpg' : index === 51 ? 'private title sentinel' : 'photo ' + (index + 1),
+                encryption_state: index === 51 ? 'encrypted_unlocked' : 'plain',
+            },
+            status: index === 51 ? 'unsupported' : 'ready', downloadedBytes: index === 51 ? 0 : 1024, error: null,
+        }));
+        const pack = { id: 'review-pack', ownerId: '1', name: 'Saved travel copies', status: 'ready', files };
+        let stop: (() => void) | undefined;
+        state.exports = [];
+        host.__TAURI_INTERNALS__.invoke = async (command: string, args: any = {}) => {
+            if (command === 'cmd_offline_packs_list') return {ownerId: '1', packs: [pack], freeBytes: 1e9, reserveBytes: 0};
+            if (command === 'plugin:dialog|open') return '/chosen-directory';
+            if (command === 'cmd_export_selected_files') {
+                state.exports.push({ command, ...args });
+                return '/chosen-directory/copies/telegram-drive-export.json';
+            }
+            if (command === 'cmd_verify_file_export') return new Promise(resolve => {
+                state.finishCopyVerification = () => resolve([{ file: '00001-Saved photo.jpg', status: 'verified' }]);
+            });
+            if (command === 'cmd_export_offline_pack') {
+                state.exports.push({ command, ...args });
+                if (state.exports.filter((record: any) => record.command === command).length === 1) {
+                    return new Promise((_resolve, reject) => { stop = () => reject('CANCELLED'); });
+                }
+                throw new Error('INSUFFICIENT_SPACE');
+            }
+            if (command === 'cmd_cancel_file_export') { state.exports.push({ command, ...args }); stop?.(); return; }
+            return original(command, args);
+        };
+    });
+    await page.getByRole('button', { name: 'Prepare offline pack', exact: true }).click();
+    const panel = page.getByRole('region', { name: 'Offline trip packs' });
+    const selected = panel.getByRole('button', { name: /Export file copies/ }).first();
+    await selected.click();
+    await expect.poll(() => page.evaluate(() => typeof (window as any).__workspaceTest.finishCopyVerification)).toBe('function');
+    await expect(panel.getByRole('status')).toHaveText('Verifying file');
+    await expect(panel.getByRole('button', { name: 'Cancel', exact: true })).toHaveCount(0);
+    await page.evaluate(() => (window as any).__workspaceTest.finishCopyVerification());
+    await expect(panel.getByRole('button', { name: 'Open 00001-Saved photo.jpg' })).toBeVisible();
+    const pack = panel.getByRole('article').filter({ hasText: 'Saved travel copies' });
+    await pack.getByText('52 files selected', { exact: true }).click();
+    const list = pack.locator('details ol');
+    await expect(list.getByRole('listitem')).toHaveCount(50);
+    await pack.getByRole('button', { name: 'Show more files' }).click();
+    await expect(list.getByRole('listitem')).toHaveCount(52);
+    await expect(list.getByRole('listitem').last()).toHaveText('Protected');
+    await expect(list).not.toContainText('private title sentinel');
+    await expect(pack.getByText('Copies with the same name will be numbered.')).toBeVisible();
+    const exportPack = pack.getByRole('button', { name: /Export file copies/ });
+    await exportPack.click();
+    await pack.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(exportPack).toBeEnabled();
+    await expect(pack.getByRole('alert')).toHaveCount(0);
+    const operations = await page.evaluate(() => (window as any).__workspaceTest.exports);
+    expect(operations).toEqual([
+        { command: 'cmd_export_selected_files', ownerId: '1', keys: ['saved:42'], id: expect.any(String), destination: '/chosen-directory' },
+        { command: 'cmd_export_offline_pack', ownerId: '1', packId: 'review-pack', id: expect.any(String), destination: '/chosen-directory' },
+        { command: 'cmd_cancel_file_export', ownerId: '1', id: operations[1].id },
+    ]);
+    await exportPack.click();
+    await expect(pack.getByRole('alert')).toBeVisible();
 });

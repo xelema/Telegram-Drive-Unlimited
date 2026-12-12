@@ -1,6 +1,6 @@
 use crate::api_catalog::{self, ApiFile, CatalogError};
 use crate::bandwidth::{BandwidthManager, BandwidthReservation};
-use crate::commands::fs::verify_forwarded_messages;
+use crate::commands::fs::{move_files, MoveFailure, PartialFileGuard as TempFileGuard};
 use crate::commands::preview::THUMBNAIL_EXTS;
 use crate::commands::utils::{map_error, media_size, resolve_peer};
 use crate::commands::TelegramState;
@@ -43,6 +43,97 @@ fn sanitise_upload_filename(value: &str) -> String {
 /// Shared state for the API server — holds the key hash for auth checks
 pub struct ApiState {
     pub key_hash: Option<String>,
+    upload_batches: std::sync::Mutex<HashMap<String, UploadBatch>>,
+}
+
+struct UploadBatch {
+    account: AccountGuard,
+    issued: std::time::Instant,
+}
+
+const UPLOAD_BATCH_LIFETIME: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+#[post("/api/v1/upload-batches")]
+async fn api_begin_upload_batch(
+    req: HttpRequest,
+    api_state: web::Data<ApiState>,
+    cache_dirs: web::Data<CacheDirs>,
+) -> impl Responder {
+    if let Err(error) = check_auth(&req, &api_state) {
+        return *error;
+    }
+    let account = match api_account(&cache_dirs.account_root) {
+        Ok(account) => account,
+        Err(error) => return *error,
+    };
+    let mut batches = api_state
+        .upload_batches
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    batches.retain(|_, batch| {
+        batch.issued.elapsed() < UPLOAD_BATCH_LIFETIME && batch.account.validate().is_ok()
+    });
+    if batches.len() >= 256 {
+        return json_error("BATCH_LIMIT", "Too many active upload batches", 429);
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let committed = account.commit(|| {
+        batches.insert(
+            token.clone(),
+            UploadBatch {
+                account: account.clone(),
+                issued: std::time::Instant::now(),
+            },
+        );
+        Ok(())
+    });
+    match committed {
+        Ok(()) => HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(serde_json::json!({
+                "token": token,
+                "expires_in_seconds": UPLOAD_BATCH_LIFETIME.as_secs(),
+            })),
+        Err(error) => json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409),
+    }
+}
+
+fn upload_batch_account(
+    req: &HttpRequest,
+    state: &ApiState,
+    root: &std::path::Path,
+) -> Result<AccountGuard, Box<HttpResponse>> {
+    let current = api_account(root)?;
+    let Some(raw) = req.headers().get("X-Upload-Batch") else {
+        return Ok(current);
+    };
+    let token = raw
+        .to_str()
+        .ok()
+        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()));
+    let batches = state
+        .upload_batches
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let bound = token.and_then(|token| batches.get(token)).filter(|batch| {
+        batch.issued.elapsed() < UPLOAD_BATCH_LIFETIME && batch.account.same_session(&current)
+    });
+    let Some(bound) = bound else {
+        return Err(Box::new(json_error(
+            crate::error_codes::ACCOUNT_CHANGED,
+            "Upload batch expired or its account changed. Review confirmed uploads before starting another batch.",
+            409,
+        )));
+    };
+    bound
+        .account
+        .validate()
+        .map_err(|error| Box::new(json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409)))?;
+    Ok(bound.account.clone())
 }
 
 /// Cache directory paths used by the API server for cleanup operations.
@@ -75,6 +166,69 @@ fn json_error(code: &str, message: &str, status: u16) -> HttpResponse {
     HttpResponse::build(actix_web::http::StatusCode::from_u16(status).unwrap()).json(body)
 }
 
+fn move_failure(error: MoveFailure) -> HttpResponse {
+    let status = match error.code {
+        "PEER_ERROR" | "INVALID_FILE_IDS" => 400,
+        "MESSAGE_NOT_FOUND" => 404,
+        "ENCRYPTION_STATE_UNKNOWN" => 503,
+        "MOVE_COPY_INCOMPLETE" | "FETCH_ERROR" => 502,
+        _ => 500,
+    };
+    json_error(error.code, &error.message, status)
+}
+
+fn multipart_unavailable() -> HttpResponse {
+    json_error(
+        crate::multipart::presentation::UNAVAILABLE,
+        "Use the desktop app for multipart files",
+        409,
+    )
+}
+
+/// Check a whole mutation against current remote identities before changing
+/// any source, destination or caption. Cached listings are not authority.
+async fn reject_multipart(
+    account: &crate::workspace::AccountGuard,
+    client: &grammers_client::Client,
+    state: &TelegramState,
+    folder: Option<i64>,
+    ids: &[i32],
+) -> Option<HttpResponse> {
+    let peer = match resolve_peer(client, folder, &state.peer_cache).await {
+        Ok(peer) => peer,
+        Err(e) => return Some(json_error("PEER_ERROR", &e, 400)),
+    };
+    for batch in ids.chunks(100) {
+        let messages = match crate::commands::fs::mutation_messages(client, &peer, batch).await {
+            Ok(messages) => messages,
+            Err(e) => return Some(json_error("FETCH_ERROR", &e, 503)),
+        };
+        if let Some(error) = api_scope_error(account) {
+            return Some(error);
+        }
+        if messages.len() != batch.len() {
+            return Some(json_error(
+                "FETCH_ERROR",
+                "Incomplete Telegram response",
+                503,
+            ));
+        }
+        for (expected, message) in batch.iter().zip(messages) {
+            let Some(m) = message.filter(|row| row.id() == *expected) else {
+                return Some(json_error(
+                    "MESSAGE_NOT_FOUND",
+                    "Refresh the source folder",
+                    404,
+                ));
+            };
+            if crate::multipart::kind(&m) != crate::multipart::Kind::Ordinary {
+                return Some(multipart_unavailable());
+            }
+        }
+    }
+    None
+}
+
 async fn api_registered_encrypted(
     account: &crate::workspace::AccountGuard,
     client: &grammers_client::Client,
@@ -84,30 +238,35 @@ async fn api_registered_encrypted(
 ) -> Result<bool, String> {
     account.validate()?;
     let peer = resolve_peer(client, folder_id, &state.peer_cache).await?;
-    let message = client
-        .get_messages_by_id(peer, &[message_id])
-        .await
-        .map_err(|error| error.to_string())?
+    let message = crate::commands::fs::mutation_messages(client, &peer, &[message_id])
+        .await?
         .into_iter()
         .flatten()
         .next()
         .ok_or("File not found")?;
+    if crate::multipart::kind(&message) != crate::multipart::Kind::Ordinary {
+        return Err(crate::multipart::presentation::UNAVAILABLE.into());
+    }
     let Some(media) = message.media() else {
         account.validate()?;
         return Ok(false);
     };
-    let encrypted = crate::commands::fs::resolve_remote_envelope(
+    use crate::crypto::policy::{ensure_plaintext_media, PlaintextError, PlaintextUse};
+    match ensure_plaintext_media(
         account,
         client,
         folder_id,
         message_id,
         &media,
         message.text(),
+        PlaintextUse::Api,
     )
-    .await?
-    .is_some();
-    account.validate()?;
-    Ok(encrypted)
+    .await
+    {
+        Ok(()) => Ok(false),
+        Err(PlaintextError::Protected(_)) => Ok(true),
+        Err(PlaintextError::Unknown(error)) => Err(error),
+    }
 }
 
 async fn api_account_client(
@@ -207,7 +366,7 @@ fn api_scope_error(account: &crate::workspace::AccountGuard) -> Option<HttpRespo
     account
         .validate()
         .err()
-        .map(|error| json_error("ACCOUNT_CHANGED", &error, 409))
+        .map(|error| json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409))
 }
 
 fn account_response(
@@ -240,21 +399,33 @@ async fn api_protected_response(
     caption: &str,
     explanation: &str,
 ) -> Option<HttpResponse> {
-    match crate::commands::fs::resolve_remote_envelope(
-        account, client, folder, message, media, caption,
+    use crate::crypto::policy::{ensure_plaintext_media, PlaintextError, PlaintextUse};
+    match ensure_plaintext_media(
+        account,
+        client,
+        folder,
+        message,
+        media,
+        caption,
+        PlaintextUse::Api,
     )
     .await
     {
-        Ok(None) => None,
-        Ok(Some(_)) => Some(json_error("ENCRYPTED_ROUTE_UNAVAILABLE", explanation, 409)),
-        Err(error) => Some(json_error("ENCRYPTION_STATE_UNKNOWN", &error, 503)),
+        Ok(()) => None,
+        Err(PlaintextError::Unknown(e)) if e == crate::multipart::presentation::UNAVAILABLE => {
+            Some(multipart_unavailable())
+        }
+        Err(PlaintextError::Protected(code)) => Some(json_error(code, explanation, 409)),
+        Err(PlaintextError::Unknown(error)) => {
+            Some(json_error("ENCRYPTION_STATE_UNKNOWN", &error, 503))
+        }
     }
 }
 
 struct CleanupStream {
     account: crate::workspace::AccountGuard,
     file: tokio::fs::File,
-    path: std::path::PathBuf,
+    _stage: TempFileGuard,
 }
 
 impl futures::Stream for CleanupStream {
@@ -289,15 +460,6 @@ impl futures::Stream for CleanupStream {
             Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-impl Drop for CleanupStream {
-    fn drop(&mut self) {
-        let path = self.path.clone();
-        tokio::spawn(async move {
-            let _ = tokio::fs::remove_file(path).await;
-        });
     }
 }
 
@@ -642,16 +804,18 @@ async fn api_get_file(
             Ok(p) => p,
             Err(e) => return json_error("PEER_ERROR", &e, 400),
         };
-        match client.get_messages_by_id(peer, &[message_id]).await {
-            Ok(messages) => match messages
-                .into_iter()
-                .flatten()
-                .next()
-                .and_then(|message| api_catalog::file_from_message(&message, query.folder_id))
-            {
-                Some(file) => HttpResponse::Ok().json(file),
-                None => json_error("NOT_FOUND", "File not found", 404),
-            },
+        match crate::commands::fs::mutation_messages(&client, &peer, &[message_id]).await {
+            Ok(messages) => {
+                if let Some(message) = messages.into_iter().flatten().next() {
+                    if let Some(file) =
+                        api_catalog::logical_file(&account, &client, &message, query.folder_id)
+                            .await
+                    {
+                        return HttpResponse::Ok().json(file);
+                    }
+                }
+                json_error("NOT_FOUND", "File not found", 404)
+            }
             Err(e) => json_error("FETCH_ERROR", &format!("Failed to fetch file: {}", e), 500),
         }
     }
@@ -688,7 +852,7 @@ async fn api_download_file(
         Err(e) => return json_error("PEER_ERROR", &e, 400),
     };
 
-    match client.get_messages_by_id(peer, &[message_id]).await {
+    match crate::commands::fs::mutation_messages(&client, &peer, &[message_id]).await {
         Ok(messages) => {
             if let Some(Some(msg)) = messages.first() {
             if let Some(media) = msg.media() {
@@ -747,6 +911,14 @@ struct BulkPayload {
 struct BulkResponse {
     success: bool,
     count: usize,
+}
+
+fn bulk_folder(value: Option<&serde_json::Value>) -> Result<Option<i64>, Box<HttpResponse>> {
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::String(text)) => folder_scope(Some(text)).map(Option::flatten),
+        Some(other) => folder_scope(Some(&other.to_string())).map(Option::flatten),
+    }
 }
 
 fn parse_bulk_file_ids(values: &[serde_json::Value]) -> Result<Vec<i32>, String> {
@@ -851,14 +1023,11 @@ fn archive_entry_name(name: String, used: &mut HashSet<String>) -> String {
 fn spawn_archive_writer(
     path: std::path::PathBuf,
     mut parts: tokio::sync::mpsc::Receiver<ArchivePart>,
-) -> tokio::task::JoinHandle<Result<(), String>> {
+) -> tokio::task::JoinHandle<Result<TempFileGuard, String>> {
     tokio::task::spawn_blocking(move || {
-        // `create_new` refuses to reuse an existing name instead of truncating it.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| format!("ZIP_CREATE_FAILED: {}", e))?;
+        let file = crate::commands::fs::create_private_partial_file(&path)
+            .map_err(|e| format!("ZIP_CREATE_FAILED: {e}"))?;
+        let guard = TempFileGuard::new(path);
         let mut zip = zip::ZipWriter::new(file);
         while let Some(part) = parts.blocking_recv() {
             match part {
@@ -877,7 +1046,7 @@ fn spawn_archive_writer(
         }
         zip.finish()
             .map_err(|e| format!("ZIP_FINISH_FAILED: {}", e))?;
-        Ok(())
+        Ok(guard)
     })
 }
 
@@ -889,6 +1058,7 @@ async fn api_bulk_files(
     api_state: web::Data<ApiState>,
     net_config: web::Data<Arc<NetworkConfig>>,
     cache_dirs: web::Data<CacheDirs>,
+    database: web::Data<crate::db::DbConnection>,
 ) -> impl Responder {
     if let Err(e) = check_auth(&req, &api_state) {
         return *e;
@@ -908,35 +1078,23 @@ async fn api_bulk_files(
         Err(error) => return json_error("INVALID_FILE_IDS", &error, 400),
     };
 
-    let source_folder: Option<i64> = body.folder_id.as_ref().and_then(|val| {
-        if let Some(i) = val.as_i64() {
-            Some(i)
-        } else if let Some(s) = val.as_str() {
-            s.parse::<i64>().ok()
-        } else {
-            None
-        }
-    });
+    let source_folder = match bulk_folder(body.folder_id.as_ref()) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
+    let target_folder = match bulk_folder(body.payload.as_ref().and_then(|p| p.folder_id.as_ref())) {
+        Ok(id) => id,
+        Err(error) => return *error,
+    };
 
-    let target_folder: Option<i64> = body
-        .payload
-        .as_ref()
-        .and_then(|p| p.folder_id.as_ref())
-        .and_then(|val| {
-            if let Some(i) = val.as_i64() {
-                Some(i)
-            } else if let Some(s) = val.as_str() {
-                s.parse::<i64>().ok()
-            } else {
-                None
-            }
-        });
-
-    if body.action != "delete" {
+    if let Some(error) = reject_multipart(&account, &client, &tg_state, source_folder, &ids).await {
+        return error;
+    }
+    if !matches!(body.action.as_str(), "delete"|"move") {
         for message_id in &ids {
             match api_registered_encrypted(&account, &client, tg_state.get_ref(), source_folder, *message_id).await {
                 Ok(false) => {},
-                Ok(true) => return json_error("ENCRYPTED_BULK_ACTION_UNAVAILABLE", "This bulk action is disabled for encrypted files until registry-safe handling is available", 409),
+                Ok(true) => return json_error("ENCRYPTED_BULK_ACTION_UNAVAILABLE", "This bulk action is unavailable for encrypted files", 409),
                 Err(error) => return json_error("ENCRYPTION_STATE_UNKNOWN", &error, 503),
             }
         }
@@ -953,7 +1111,7 @@ async fn api_bulk_files(
                 return json_error("DELETE_FAILED", &e.to_string(), 500);
             }
             let changes = ids.iter().map(|message| crate::workspace::remote_changes::Change::Delete { folder: source_folder, message: *message }).collect();
-            if let Err(error) = crate::workspace::remote_changes::record(&account, changes).await {
+            if let Err(error) = crate::workspace::remote_changes::record_and_invalidate(&account, changes).await {
                 return json_error("LOCAL_UPDATE_FAILED", &error, 500);
             }
 
@@ -970,49 +1128,9 @@ async fn api_bulk_files(
             );
         }
         "move" => {
-            let source_peer = match resolve_peer(&client, source_folder, &tg_state.peer_cache).await
-            {
-                Ok(p) => p,
-                Err(e) => return json_error("PEER_ERROR", &e, 400),
-            };
-            let target_peer = match resolve_peer(&client, target_folder, &tg_state.peer_cache).await
-            {
-                Ok(p) => p,
-                Err(e) => return json_error("PEER_ERROR", &e, 400),
-            };
             if source_folder != target_folder {
-                if let Some(error) = api_scope_error(&account) { return error; }
-            let forwarded = match client
-                    .forward_messages(&target_peer, &ids, &source_peer)
-                    .await
-                {
-                    Ok(messages) => messages,
-                    Err(e) => {
-                        return json_error(
-                            "MOVE_FORWARD_FAILED",
-                            &format!("Forward failed: {}", e),
-                            500,
-                        )
-                    }
-                };
-                if let Err(error) = verify_forwarded_messages(&ids, &forwarded) {
-                    return json_error("MOVE_COPY_INCOMPLETE", &error, 502);
-                }
-                if let Some(error) = api_scope_error(&account) { return error; }
-            if let Err(e) = client.delete_messages(&source_peer, &ids).await {
-                    return json_error(
-                        "MOVE_DELETE_FAILED",
-                        &format!("Delete original failed: {}", e),
-                        500,
-                    );
-                }
-
-                // Clean up stale thumbnail and preview caches for the old message IDs.
-                let changes = ids.iter().zip(forwarded.iter().flatten()).map(|(message, forwarded)| crate::workspace::remote_changes::Change::Move {
-                    source: source_folder, message: *message, target: target_folder, new_message: forwarded.id(),
-                }).collect();
-                if let Err(error) = crate::workspace::remote_changes::record(&account, changes).await {
-                    return json_error("LOCAL_UPDATE_FAILED", &error, 500);
+                if let Err(error) = move_files(&account, &client, tg_state.get_ref(), database.get_ref(), source_folder, target_folder, &ids).await {
+                    return move_failure(error);
                 }
                 // After a move (forward+delete), messages get new IDs in the target folder,
                 // so any cached thumbnails/previews under the old IDs are orphaned.
@@ -1040,7 +1158,7 @@ async fn api_bulk_files(
             let mut names = HashSet::new();
             let mut selected = Vec::new();
             for mid in &ids {
-                let messages = match client.get_messages_by_id(&peer, &[*mid]).await {
+                let messages = match crate::commands::fs::mutation_messages(&client, &peer, &[*mid]).await {
                     Ok(m) => m,
                     Err(error) => {
                         return json_error(
@@ -1064,6 +1182,9 @@ async fn api_bulk_files(
                         409,
                     );
                 };
+                if crate::multipart::kind(&message) != crate::multipart::Kind::Ordinary {
+                    return multipart_unavailable();
+                }
                 let filename = match &media {
                     Media::Document(document) => sanitise_upload_filename(document.name()),
                     Media::Photo(_) => format!("photo_{mid}.jpg"),
@@ -1102,7 +1223,7 @@ async fn api_bulk_files(
             ));
 
             let mut reservation=match BandwidthReservation::download(req.app_data::<web::Data<Arc<BandwidthManager>>>().expect("Shared bandwidth accounting").get_ref().clone(),total_bytes) {
-                Ok(hold)=>hold,Err(error)=>return json_error("BANDWIDTH_LIMIT",&error,429)
+                Ok(hold)=>hold,Err(error)=>return json_error(crate::error_codes::BANDWIDTH_LIMIT,&error,429)
             };
 
             // Each file goes from Telegram to the ZIP on disk in chunks; the
@@ -1121,7 +1242,17 @@ async fn api_bulk_files(
                 let mut download_iter = client.iter_download(media);
                 let chunk_account = account.clone();
                 let chunk_network=net_config.clone();
+                #[cfg(feature = "native-e2e")]
+                let fixture = crate::native_e2e::multipart::lookup(&client, &peer, &[*mid])
+                    .and_then(|rows| rows.into_iter().flatten().next())
+                    .and_then(|message| crate::native_e2e::multipart::read(&peer, &message));
                 let chunks = async_stream::try_stream! {
+                    #[cfg(feature = "native-e2e")]
+                    if let Some(bytes) = fixture {
+                        yield bytes?;
+                        crate::native_e2e::multipart::wait_for_read(*mid).await?;
+                        return;
+                    }
                     while let Some(chunk) = download_iter.next().await.map_err(|error| error.to_string())? {
                         chunk_account.validate()?;
                         chunk_network.pacer.wait(&chunk_network,crate::traffic::Direction::Download,chunk.len(),||chunk_account.validate()).await?;
@@ -1151,16 +1282,16 @@ async fn api_bulk_files(
             }
             drop(parts);
             let written = writer.await;
-            let failure = failure.or_else(|| match written {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(json_error("ARCHIVE_FAILED", &e, 500)),
-                Err(e) => Some(json_error("ARCHIVE_PANIC", &e.to_string(), 500)),
-            });
             if let Some(failure) = failure {
-                let _ = tokio::fs::remove_file(&temp_zip_path).await;
                 return failure;
             }
-
+            // The writer owns cleanup until it finishes. Transfer that same
+            // guard to the HTTP body only after the final account check.
+            let stage = match written {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(e)) => return json_error("ARCHIVE_FAILED", &e, 500),
+                Err(e) => return json_error("ARCHIVE_PANIC", &e.to_string(), 500),
+            };
             let file = match tokio::fs::File::open(&temp_zip_path).await {
                 Ok(f) => f,
                 Err(e) => return json_error("OPEN_ZIP_FAILED", &e.to_string(), 500),
@@ -1171,7 +1302,7 @@ async fn api_bulk_files(
             let stream = CleanupStream {
                 account: account.clone(),
                 file,
-                path: temp_zip_path,
+                _stage: stage,
             };
 
             return HttpResponse::Ok()
@@ -1185,7 +1316,6 @@ async fn api_bulk_files(
         _ => return json_error("INVALID_ACTION", "Unsupported bulk action", 400),
     }
 
-    api_catalog::invalidate_cached(account.owner);
     HttpResponse::Ok().json(BulkResponse {
         success: true,
         count: ids.len(),
@@ -1279,9 +1409,14 @@ async fn api_delete_file(
     if let Some(error) = api_scope_error(&account) {
         return error;
     }
+    if let Some(error) =
+        reject_multipart(&account, &client, &tg_state, folder_id, &[message_id]).await
+    {
+        return error;
+    }
     match client.delete_messages(&peer, &[message_id]).await {
         Ok(_) => {
-            if let Err(error) = crate::workspace::remote_changes::record(
+            if let Err(error) = crate::workspace::remote_changes::record_and_invalidate(
                 &account,
                 vec![crate::workspace::remote_changes::Change::Delete {
                     folder: folder_id,
@@ -1292,7 +1427,6 @@ async fn api_delete_file(
             {
                 return json_error("LOCAL_UPDATE_FAILED", &error, 500);
             }
-            api_catalog::invalidate_cached(account.owner);
             account_response(
                 &account,
                 HttpResponse::Ok().json(serde_json::json!({ "success": true })),
@@ -1358,6 +1492,9 @@ async fn api_copy_file(
         .await
         {
             Ok(value) => value,
+            Err(e) if e == crate::multipart::presentation::UNAVAILABLE => {
+                return multipart_unavailable()
+            }
             Err(e) => return json_error("ENCRYPTION_REGISTRY_UNAVAILABLE", &e, 503),
         };
 
@@ -1371,9 +1508,8 @@ async fn api_copy_file(
             Ok(forwarded) => {
                 if let Err(error) = crate::file_inventory::changed(&account, target_folder_id, &[])
                 {
-                    return json_error("ACCOUNT_CHANGED", &error, 409);
+                    return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
                 }
-                api_catalog::invalidate_cached(account.owner);
                 if source_is_encrypted {
                     let new_id = forwarded
                         .first()
@@ -1429,6 +1565,7 @@ async fn api_update_file(
     tg_state: web::Data<Arc<TelegramState>>,
     api_state: web::Data<ApiState>,
     cache_dirs: web::Data<CacheDirs>,
+    database: web::Data<crate::db::DbConnection>,
 ) -> impl Responder {
     if let Err(e) = check_auth(&req, &api_state) {
         return *e;
@@ -1444,144 +1581,167 @@ async fn api_update_file(
             Err(error) => return json_error("ACCOUNT_UNAVAILABLE", &error, 503),
         };
     let response = async {
-    // Reconcile the two mutation scopes even if a remote reply is uncertain.
-    if let Err(error) = crate::file_inventory::changed(&account, body.source_folder_id, &[message_id]) {
-        return json_error("ACCOUNT_CHANGED", &error, 409);
-    }
-    if let Some(target) = body.folder_id {
-        if let Err(error) = crate::file_inventory::changed(&account, Some(target), &[]) {
-            return json_error("ACCOUNT_CHANGED", &error, 409);
+        // Reconcile the two mutation scopes even if a remote reply is uncertain.
+        if let Err(error) =
+            crate::file_inventory::changed(&account, body.source_folder_id, &[message_id])
+        {
+            return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
         }
-    }
-    api_catalog::invalidate_cached(account.owner);
-    match api_registered_encrypted(&account, &client, tg_state.get_ref(), body.source_folder_id, message_id).await {
-        Ok(true) => return json_error(
-            "ENCRYPTED_UPDATE_UNAVAILABLE",
-            "Encrypted rename/move through the local API is disabled until authenticated metadata and registry updates are supported",
-            409,
-        ),
-        Ok(false) => {}
-        Err(error) => return json_error("ENCRYPTION_STATE_UNKNOWN", &error, 503),
-    }
+        if let Some(target) = body.folder_id {
+            if let Err(error) = crate::file_inventory::changed(&account, Some(target), &[]) {
+                return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
+            }
+        }
+        if body.name.is_none() && body.folder_id.is_none() {
+            return json_error("INVALID_UPDATE", "Provide a name or target folder ID", 400);
+        }
 
+        if body.name.as_ref().is_some_and(|name| {
+            crate::multipart::classify(name, name) != crate::multipart::Kind::Ordinary
+        }) {
+            return multipart_unavailable();
+        }
+        if let Some(error) = reject_multipart(
+            &account,
+            &client,
+            &tg_state,
+            body.source_folder_id,
+            &[message_id],
+        )
+        .await
+        {
+            return error;
+        }
 
+        // Rename first — edits the original message's caption so the
+        // updated name is carried over if a move (forward) follows.
+        if let Some(ref new_name) = body.name {
+            let rename_peer =
+                match resolve_peer(&client, body.source_folder_id, &tg_state.peer_cache).await {
+                    Ok(p) => p,
+                    Err(e) => return json_error("PEER_ERROR", &e, 400),
+                };
 
-    // Rename first — edits the original message's caption so the
-    // updated name is carried over if a move (forward) follows.
-    if let Some(ref new_name) = body.name {
-        let rename_peer =
-            match resolve_peer(&client, body.source_folder_id, &tg_state.peer_cache).await {
-                Ok(p) => p,
-                Err(e) => return json_error("PEER_ERROR", &e, 400),
+            // Verify the message exists before attempting to edit it.
+            // This avoids a cryptic MESSAGE_ID_INVALID RPC error when the message
+            // was moved or deleted since the file list was loaded.
+            let messages =
+                match crate::commands::fs::mutation_messages(&client, &rename_peer, &[message_id])
+                    .await
+                {
+                    Ok(msgs) => msgs,
+                    Err(e) => {
+                        return json_error(
+                            "FETCH_ERROR",
+                            &format!("Failed to fetch message for rename: {}", e),
+                            500,
+                        )
+                    }
+                };
+            let Some(message) = messages.first().and_then(Option::as_ref) else {
+                return json_error("MESSAGE_NOT_FOUND", "Refresh the source folder", 404);
+            };
+            // A protected marker suffices to refuse even a corrupt envelope. No
+            // plaintext caption may be sent by a combined rename/move request.
+            if let Some(media) = message.media() {
+                use crate::crypto::policy::{ensure_plaintext_media, PlaintextError, PlaintextUse};
+                match ensure_plaintext_media(
+                    &account,
+                    &client,
+                    body.source_folder_id,
+                    message_id,
+                    &media,
+                    message.text(),
+                    PlaintextUse::Preview,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(PlaintextError::Protected(_)) => {
+                        return json_error(
+                            "ENCRYPTED_UPDATE_UNAVAILABLE",
+                            "Encrypted names can only be changed locally in the unlocked app",
+                            409,
+                        )
+                    }
+                    Err(PlaintextError::Unknown(error)) => {
+                        return json_error("ENCRYPTION_STATE_UNKNOWN", &error, 503)
+                    }
+                }
+            }
+
+            let input_peer = match peer_to_input_peer(&rename_peer) {
+                Ok(ip) => ip,
+                Err(e) => return json_error("PEER_CONVERT_ERROR", &e, 400),
             };
 
-        // Verify the message exists before attempting to edit it.
-        // This avoids a cryptic MESSAGE_ID_INVALID RPC error when the message
-        // was moved or deleted since the file list was loaded.
-        let messages = match client.get_messages_by_id(&rename_peer, &[message_id]).await {
-            Ok(msgs) => msgs,
-            Err(e) => {
-                return json_error(
-                    "FETCH_ERROR",
-                    &format!("Failed to fetch message for rename: {}", e),
-                    500,
-                )
+            if let Some(error) = api_scope_error(&account) {
+                return error;
             }
-        };
-        if messages.iter().flatten().next().is_none() {
-            return json_error(
-                "MESSAGE_NOT_FOUND",
-                &format!(
-                    "Message {} not found in folder {:?}. The file may have been moved or deleted. Please refresh.",
-                    message_id, body.source_folder_id
-                ),
-                404,
-            );
-        }
-
-        let input_peer = match peer_to_input_peer(&rename_peer) {
-            Ok(ip) => ip,
-            Err(e) => return json_error("PEER_CONVERT_ERROR", &e, 400),
-        };
-
-        if let Some(error) = api_scope_error(&account) { return error; }
-        if let Err(e) = client
-            .invoke(&tl::functions::messages::EditMessage {
-                peer: input_peer,
-                id: message_id,
-                no_webpage: false,
-                invert_media: false,
-                message: Some(new_name.clone()),
-                media: None,
-                reply_markup: None,
-                entities: None,
-                schedule_date: None,
-                quick_reply_shortcut_id: None,
-                schedule_repeat_period: None,
-            })
-            .await
-        {
-            return json_error("RENAME_FAILED", &e.to_string(), 500);
-        }
-        if let Err(error) = crate::workspace::remote_changes::record(&account, vec![crate::workspace::remote_changes::Change::Rename {
-            folder: body.source_folder_id, message: message_id, name: new_name.clone(),
-        }]).await {
-            return json_error("LOCAL_UPDATE_FAILED", &error, 500);
-        }
-    }
-
-    if let Some(target_folder_id) = body.folder_id {
-        let source_folder_id = body.source_folder_id;
-        if source_folder_id != body.folder_id {
-            let source_peer =
-                match resolve_peer(&client, source_folder_id, &tg_state.peer_cache).await {
-                    Ok(p) => p,
-                    Err(e) => return json_error("SOURCE_PEER_ERROR", &e, 400),
-                };
-            let target_peer =
-                match resolve_peer(&client, Some(target_folder_id), &tg_state.peer_cache).await {
-                    Ok(p) => p,
-                    Err(e) => return json_error("TARGET_PEER_ERROR", &e, 400),
-                };
-
-            if let Some(error) = api_scope_error(&account) { return error; }
-            let forwarded = match client
-                .forward_messages(&target_peer, &[message_id], &source_peer)
+            if let Err(e) = client
+                .invoke(&tl::functions::messages::EditMessage {
+                    peer: input_peer,
+                    id: message_id,
+                    no_webpage: false,
+                    invert_media: false,
+                    message: Some(new_name.clone()),
+                    media: None,
+                    reply_markup: None,
+                    entities: None,
+                    schedule_date: None,
+                    quick_reply_shortcut_id: None,
+                    schedule_repeat_period: None,
+                })
                 .await
             {
-                Ok(messages) => messages,
-                Err(e) => return json_error("MOVE_FORWARD_FAILED", &e.to_string(), 500),
-            };
-            if let Err(error) = verify_forwarded_messages(&[message_id], &forwarded) {
-                return json_error("MOVE_COPY_INCOMPLETE", &error, 502);
+                return json_error("RENAME_FAILED", &e.to_string(), 500);
             }
-            if let Some(error) = api_scope_error(&account) { return error; }
-            if let Err(e) = client.delete_messages(&source_peer, &[message_id]).await {
-                return json_error("MOVE_DELETE_FAILED", &e.to_string(), 500);
-            }
-
-            // Clean up stale thumbnail and preview caches for the old message ID
-            let changes = forwarded.iter().flatten().map(|forwarded| crate::workspace::remote_changes::Change::Move {
-                source: source_folder_id, message: message_id, target: Some(target_folder_id), new_message: forwarded.id(),
-            }).collect();
-            if let Err(error) = crate::workspace::remote_changes::record(&account, changes).await {
+            if let Err(error) = crate::workspace::remote_changes::record_and_invalidate(
+                &account,
+                vec![crate::workspace::remote_changes::Change::Rename {
+                    folder: body.source_folder_id,
+                    message: message_id,
+                    name: new_name.clone(),
+                }],
+            )
+            .await
+            {
                 return json_error("LOCAL_UPDATE_FAILED", &error, 500);
             }
-            let source_folder_key = source_folder_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "home".to_string());
-            spawn_cache_cleanup(
-                account.clone(),
-                cache_dirs.thumbnail_dir.clone(),
-                cache_dirs.preview_dir.clone(),
-                vec![message_id],
-                source_folder_key,
-            );
         }
-    }
 
-    HttpResponse::Ok().json(serde_json::json!({ "success": true }))
-    }.await;
+        if let Some(target_folder_id) = body.folder_id {
+            let source_folder_id = body.source_folder_id;
+            if source_folder_id != body.folder_id {
+                if let Err(error) = move_files(
+                    &account,
+                    &client,
+                    tg_state.get_ref(),
+                    database.get_ref(),
+                    source_folder_id,
+                    Some(target_folder_id),
+                    &[message_id],
+                )
+                .await
+                {
+                    return move_failure(error);
+                }
+                let source_folder_key = source_folder_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "home".to_string());
+                spawn_cache_cleanup(
+                    account.clone(),
+                    cache_dirs.thumbnail_dir.clone(),
+                    cache_dirs.preview_dir.clone(),
+                    vec![message_id],
+                    source_folder_key,
+                );
+            }
+        }
+
+        HttpResponse::Ok().json(serde_json::json!({ "success": true }))
+    }
+    .await;
     account_response(&account, response)
 }
 
@@ -1599,9 +1759,21 @@ async fn api_upload_file(
         return *e;
     }
 
-    let (account, client) = match api_session(&cache_dirs.account_root, tg_state.get_ref()).await {
-        Ok(session) => session,
-        Err(error) => return error,
+    let account = match upload_batch_account(&req, &api_state, &cache_dirs.account_root) {
+        Ok(account) => account,
+        Err(error) => return *error,
+    };
+    let respect = net_config.should_respect_flood_wait();
+    let ready = || tg_state.wait_for_flood_cooldown(&account, "", respect);
+    let delayed = |reason: &str| {
+        api_scope_error(&account).unwrap_or_else(|| json_error("UPLOAD_FAILED", reason, 503))
+    };
+    if let Err(err) = ready().await {
+        return delayed(&err);
+    }
+    let client = match api_catalog::client(&account, tg_state.get_ref()).await {
+        Ok(client) => client,
+        Err(error) => return catalog_error(error),
     };
 
     let staging = match crate::temp_artifacts::staging_root() {
@@ -1613,16 +1785,11 @@ async fn api_upload_file(
         rand::random::<u64>(),
         rand::random::<u64>()
     ));
-    // `create_new` refuses to reuse an existing name instead of truncating it.
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => return json_error("TEMP_FILE_CREATE_FAILED", &e.to_string(), 500),
+    let (file, _stage) = match crate::temp_artifacts::create_staging_file(temp_path.clone()).await {
+        Ok(value) => value,
+        Err(e) => return json_error("TEMP_FILE_CREATE_FAILED", &e, 500),
     };
+    let mut file = tokio::fs::File::from_std(file);
 
     let mut folder_id: Option<i64> = None;
     let mut filename = "file".to_string();
@@ -1636,7 +1803,6 @@ async fn api_upload_file(
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(error) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return json_error("INVALID_MULTIPART", &error.to_string(), 400);
             }
         };
@@ -1647,41 +1813,41 @@ async fn api_upload_file(
 
         if name == "file" {
             if file_seen {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return json_error("MULTIPLE_FILES", "Upload exactly one file per request", 400);
             }
             file_seen = true;
             if let Some(fname) = content_disposition.and_then(|cd| cd.get_filename()) {
                 filename = sanitise_upload_filename(fname);
+                if crate::multipart::classify(&filename, &filename)
+                    != crate::multipart::Kind::Ordinary
+                {
+                    return multipart_unavailable();
+                }
             }
             field_mime = field.content_type().map(|m| m.to_string());
             while let Some(chunk) = field.next().await {
                 let data = match chunk {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
                         return json_error("READ_ERROR", &e.to_string(), 400);
                     }
                 };
                 file_size = match file_size.checked_add(data.len() as u64) {
                     Some(total) if total <= TELEGRAM_MAX_FILE_SIZE => total,
                     _ => {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
                         return json_error(
-                            "FILE_TOO_LARGE",
+                            crate::error_codes::FILE_TOO_LARGE,
                             "File exceeds Telegram's upload size limit",
                             413,
                         );
                     }
                 };
                 if let Err(e) = file.write_all(&data).await {
-                    let _ = tokio::fs::remove_file(&temp_path).await;
                     return json_error("WRITE_ERROR", &e.to_string(), 500);
                 }
             }
         } else if name == "folder_id" {
             if folder_seen {
-                let _ = tokio::fs::remove_file(&temp_path).await;
                 return json_error("DUPLICATE_FOLDER_ID", "folder_id may be provided once", 400);
             }
             folder_seen = true;
@@ -1690,12 +1856,10 @@ async fn api_upload_file(
                 let data = match chunk {
                     Ok(d) => d,
                     Err(e) => {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
                         return json_error("READ_ERROR", &e.to_string(), 400);
                     }
                 };
                 if bytes.len().saturating_add(data.len()) > MAX_MULTIPART_METADATA_BYTES {
-                    let _ = tokio::fs::remove_file(&temp_path).await;
                     return json_error("INVALID_FOLDER_ID", "folder_id is too long", 400);
                 }
                 bytes.extend_from_slice(&data);
@@ -1705,7 +1869,6 @@ async fn api_upload_file(
                 folder_id = match val_str.parse::<i64>() {
                     Ok(id) => Some(id),
                     Err(_) => {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
                         return json_error(
                             "INVALID_FOLDER_ID",
                             "folder_id must be an integer",
@@ -1715,7 +1878,6 @@ async fn api_upload_file(
                 };
             }
         } else {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return json_error(
                 "UNKNOWN_MULTIPART_FIELD",
                 "Only file and folder_id fields are accepted",
@@ -1725,12 +1887,10 @@ async fn api_upload_file(
     }
 
     if !file_seen {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return json_error("FILE_REQUIRED", "A multipart file field is required", 400);
     }
 
     if let Err(e) = file.flush().await {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return json_error("WRITE_ERROR", &e.to_string(), 500);
     }
     drop(file);
@@ -1738,12 +1898,10 @@ async fn api_upload_file(
     let persisted_size = match tokio::fs::metadata(&temp_path).await {
         Ok(m) => m.len(),
         Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return json_error("METADATA_ERROR", &e.to_string(), 500);
         }
     };
     if persisted_size != file_size {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return json_error("SIZE_MISMATCH", "Upload staging size did not match", 500);
     }
 
@@ -1751,15 +1909,16 @@ async fn api_upload_file(
         match BandwidthReservation::upload(bw_manager.get_ref().clone(), file_size) {
             Ok(reservation) => reservation,
             Err(error) => {
-                let _ = tokio::fs::remove_file(&temp_path).await;
-                return json_error("BANDWIDTH_LIMIT", &error, 400);
+                return json_error(crate::error_codes::BANDWIDTH_LIMIT, &error, 400);
             }
         };
 
+    if let Err(err) = ready().await {
+        return delayed(&err);
+    }
     let peer = match resolve_peer(&client, folder_id, &tg_state.peer_cache).await {
         Ok(p) => p,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return json_error("PEER_ERROR", &e, 400);
         }
     };
@@ -1767,17 +1926,15 @@ async fn api_upload_file(
     let open_file = match tokio::fs::File::open(&temp_path).await {
         Ok(f) => f,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return json_error("OPEN_ERROR", &e.to_string(), 500);
         }
     };
 
     // The request body took time to arrive; the account may have changed.
     if let Some(error) = api_scope_error(&account) {
-        let _ = tokio::fs::remove_file(&temp_path).await;
         return error;
     }
-    let mut open_file = crate::traffic::Reader::new(
+    let open_file = crate::traffic::Reader::new(
         open_file,
         crate::traffic::Traffic {
             network: net_config.get_ref().clone(),
@@ -1785,6 +1942,11 @@ async fn api_upload_file(
             direction: crate::traffic::Direction::Upload,
         },
     );
+    let mut open_file =
+        crate::workspace::content_hash::DigestReader::new(open_file).exclude_name(&filename);
+    if let Err(err) = ready().await {
+        return delayed(&err);
+    }
     let upload_res = crate::sequential_upload::upload_stream(
         &client,
         &mut open_file,
@@ -1792,11 +1954,18 @@ async fn api_upload_file(
         filename.clone(),
     )
     .await;
+    let digest = open_file.finish(file_size);
     let uploaded_file = match upload_res {
         Ok(uf) => uf,
         Err(e) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
-            return json_error("UPLOAD_FAILED", &map_error(e), 500);
+            let message = map_error(e);
+            if let Some(seconds) = crate::commands::flood::seconds(&message) {
+                if let Err(err) = tg_state.record_flood_wait(&account, seconds) {
+                    return delayed(&err);
+                }
+                return delayed(&message);
+            }
+            return json_error("UPLOAD_FAILED", &message, 500);
         }
     };
 
@@ -1805,20 +1974,21 @@ async fn api_upload_file(
     let max_retries = net_config.retry_attempts();
     let base_ms = net_config.retry_base_backoff_ms();
     let max_ms = net_config.retry_max_backoff_ms();
-    let respect_flood = net_config.should_respect_flood_wait();
     let mut last_err = String::new();
     let mut sent_msg = None;
 
     for attempt in 0..=max_retries {
         // Never publish into a folder after the account that asked is gone.
         if let Some(error) = api_scope_error(&account) {
-            let _ = tokio::fs::remove_file(&temp_path).await;
             return error;
+        }
+        if let Err(err) = ready().await {
+            return delayed(&err);
         }
         match client.send_message(&peer, message.clone()).await {
             Ok(msg) => {
                 if let Err(error) = crate::file_inventory::changed(&account, folder_id, &[]) {
-                    return json_error("ACCOUNT_CHANGED", &error, 409);
+                    return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
                 }
                 sent_msg = Some(msg);
                 break;
@@ -1832,14 +2002,14 @@ async fn api_upload_file(
                     err
                 );
 
-                if respect_flood && err.starts_with("FLOOD_WAIT_") {
-                    if let Ok(secs) = err.trim_start_matches("FLOOD_WAIT_").parse::<u64>() {
-                        let wait = secs.min(300);
-                        log::info!("Respecting FLOOD_WAIT: sleeping {}s", wait);
-                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-                        last_err = err;
-                        continue;
+                if let Some(seconds) = crate::commands::flood::seconds(&err) {
+                    if let Err(reason) = tg_state.record_flood_wait(&account, seconds) {
+                        return delayed(&reason);
                     }
+                    if !respect || attempt == max_retries {
+                        return delayed(&err);
+                    }
+                    continue;
                 }
 
                 if attempt < max_retries {
@@ -1851,8 +2021,6 @@ async fn api_upload_file(
         }
     }
 
-    let _ = tokio::fs::remove_file(&temp_path).await;
-
     let msg = match sent_msg {
         Some(m) => m,
         None => {
@@ -1861,9 +2029,12 @@ async fn api_upload_file(
     };
 
     let response_file = ApiFile {
+        is_multipart: false,
+        part_count: None,
         id: i64::from(msg.id()),
         folder_id,
         document_name: filename.clone(),
+        document_id: None,
         name: filename,
         size: file_size,
         mime_type: field_mime,
@@ -1873,9 +2044,10 @@ async fn api_upload_file(
         is_document: true,
     };
     reservation.commit();
-    api_catalog::invalidate_cached(account.owner);
 
-    HttpResponse::Ok().json(response_file)
+    crate::workspace::content_hash::index_publication(&account, folder_id, &msg, digest, file_size)
+        .await;
+    account_response(&account, HttpResponse::Ok().json(response_file))
 }
 
 #[get("/api/v1/folders")]
@@ -1920,14 +2092,16 @@ async fn api_create_folder(
         Ok(session) => session,
         Err(error) => return error,
     };
-    if let Err(error) = crate::file_inventory::changed(&account, Some(i64::MIN), &[]) {
-        return json_error("ACCOUNT_CHANGED", &error, 409);
+    if let Some(error) = api_scope_error(&account) {
+        return error;
     }
-    api_catalog::invalidate_cached(account.owner);
     let response = match create_folder_inner(&body.name, &client, &tg_state.peer_cache).await {
         Ok(folder) => HttpResponse::Ok().json(folder),
         Err(e) => json_error("CREATE_FOLDER_FAILED", &e, 500),
     };
+    if let Err(error) = crate::workspace::remote_changes::folders_changed(&account) {
+        return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
+    }
     account_response(&account, response)
 }
 
@@ -1954,15 +2128,17 @@ async fn api_rename_folder(
         Ok(session) => session,
         Err(error) => return error,
     };
-    if let Err(error) = crate::file_inventory::changed(&account, Some(i64::MIN), &[]) {
-        return json_error("ACCOUNT_CHANGED", &error, 409);
+    if let Some(error) = api_scope_error(&account) {
+        return error;
     }
-    api_catalog::invalidate_cached(account.owner);
     let response =
         match rename_folder_inner(folder_id, &body.name, &client, &tg_state.peer_cache).await {
             Ok(_) => HttpResponse::Ok().json(serde_json::json!({ "success": true })),
             Err(e) => json_error("RENAME_FOLDER_FAILED", &e, 500),
         };
+    if let Err(error) = crate::workspace::remote_changes::folders_changed(&account) {
+        return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
+    }
     account_response(&account, response)
 }
 
@@ -1983,10 +2159,6 @@ async fn api_delete_folder(
         Ok(session) => session,
         Err(error) => return error,
     };
-    if let Err(error) = crate::file_inventory::changed(&account, Some(i64::MIN), &[]) {
-        return json_error("ACCOUNT_CHANGED", &error, 409);
-    }
-    api_catalog::invalidate_cached(account.owner);
     // Checked again immediately before the folder is removed.
     if let Some(error) = api_scope_error(&account) {
         return error;
@@ -1995,6 +2167,9 @@ async fn api_delete_folder(
         Ok(_) => HttpResponse::Ok().json(serde_json::json!({ "success": true })),
         Err(e) => json_error("DELETE_FOLDER_FAILED", &e, 500),
     };
+    if let Err(error) = crate::workspace::remote_changes::folders_changed(&account) {
+        return json_error(crate::error_codes::ACCOUNT_CHANGED, &error, 409);
+    }
     account_response(&account, response)
 }
 
@@ -2124,6 +2299,9 @@ async fn api_storage_stats(
 
 #[derive(Serialize)]
 struct DuplicateGroup {
+    match_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_sha256: Option<String>,
     name: String,
     size: u64,
     files: Vec<ApiFile>,
@@ -2146,26 +2324,59 @@ async fn api_storage_duplicates(
             Err(error) => return error,
         };
 
-    // Same uploaded name and same size. A rename does not hide a duplicate.
     let complete = listings.iter().all(|(_, listing)| listing.complete);
-    let mut file_groups: HashMap<(String, u64), Vec<ApiFile>> = HashMap::new();
-    for (_, listing) in &listings {
-        for file in listing.files.iter().filter(|file| file.is_document) {
-            file_groups
-                .entry((file.document_name.clone(), file.size))
-                .or_default()
-                .push(file.clone());
-        }
+    let owner = account.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Vec<DuplicateGroup>, String> {
+        use crate::workspace::content_hash::{classify, Candidate};
+        owner.validate()?;
+        let store = crate::workspace::store::Store::open(&owner.root, owner.owner)?;
+        let files = listings
+            .iter()
+            .flat_map(|(_, listing)| listing.files.iter())
+            .filter(|f| f.is_document)
+            .collect::<Vec<_>>();
+        let candidates = files
+            .iter()
+            .map(|file| Candidate {
+                key: crate::workspace::store::file_key(file.folder_id, file.id),
+                // Preserve REST's case-sensitive uploaded-name comparison on a rename.
+                name: file.document_name.clone(),
+                size: file.size,
+                document_id: file.document_id.filter(|_| !file.encrypted),
+            })
+            .collect::<Vec<_>>();
+        let mut duplicates = classify(&store, &candidates)?
+            .into_iter()
+            .map(|group| {
+                let first = files[group.entries[0]];
+                DuplicateGroup {
+                    name: first.document_name.clone(),
+                    size: first.size,
+                    match_kind: group.kind(),
+                    content_sha256: group.sha256,
+                    files: group
+                        .entries
+                        .into_iter()
+                        .map(|i| files[i].clone())
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        duplicates.sort_by(|a, b| (&a.name, a.size).cmp(&(&b.name, b.size)));
+        Ok(duplicates)
+    })
+    .await;
+    match result {
+        Ok(Ok(duplicates)) => inventory_array(&account, complete, duplicates),
+        _ => account_response(
+            &account,
+            json_error(
+                "STORAGE_UNAVAILABLE",
+                "Could not read the account inventory",
+                500,
+            ),
+        ),
     }
-
-    let mut duplicates: Vec<DuplicateGroup> = file_groups
-        .into_iter()
-        .filter(|(_, files)| files.len() > 1)
-        .map(|((name, size), files)| DuplicateGroup { name, size, files })
-        .collect();
-    duplicates.sort_by(|a, b| (&a.name, a.size).cmp(&(&b.name, b.size)));
-
-    inventory_array(&account, complete, duplicates)
 }
 
 #[get("/api/v1/folders/empty")]
@@ -2249,8 +2460,9 @@ async fn api_get_file_thumbnail(
             Ok(bytes) => HttpResponse::Ok().content_type("image/jpeg").body(bytes),
             Err(e) => json_error("STORAGE_UNAVAILABLE", &e.to_string(), 503),
         },
+        Err(e) if e == crate::multipart::presentation::UNAVAILABLE => multipart_unavailable(),
         Err(e) if e.starts_with("ENCRYPTED") => {
-            json_error("ENCRYPTED_PREVIEW_UNAVAILABLE", &e, 403)
+            json_error(crate::error_codes::ENCRYPTED_PREVIEW_UNAVAILABLE, &e, 403)
         }
         Err(e) if e.starts_with("FILE_NOT_FOUND") || e.starts_with("THUMBNAIL_UNAVAILABLE") => {
             json_error("NOT_FOUND", &e, 404)
@@ -2299,10 +2511,11 @@ async fn api_media_info(
             Err(e) => return json_error("PEER_ERROR", &e, 400),
         };
 
-        let messages = match client.get_messages_by_id(&peer, &[message_id]).await {
-            Ok(msgs) => msgs,
-            Err(e) => return json_error("GET_MESSAGE_ERROR", &e.to_string(), 500),
-        };
+        let messages =
+            match crate::commands::fs::mutation_messages(&client, &peer, &[message_id]).await {
+                Ok(msgs) => msgs,
+                Err(e) => return json_error("GET_MESSAGE_ERROR", &e.to_string(), 500),
+            };
 
         let msg = match messages.into_iter().flatten().next() {
             Some(m) => m,
@@ -2376,9 +2589,11 @@ pub fn serve(
     listener: std::net::TcpListener,
     parts: ApiServerParts,
 ) -> std::io::Result<actix_web::dev::Server> {
+    let bound_port = listener.local_addr()?.port();
     let telegram = web::Data::new(parts.telegram);
     let api_state = web::Data::new(ApiState {
         key_hash: parts.key_hash,
+        upload_batches: std::sync::Mutex::new(HashMap::new()),
     });
     let cache_dirs = web::Data::new(parts.cache_dirs);
     let bandwidth = web::Data::new(parts.bandwidth);
@@ -2425,6 +2640,7 @@ pub fn serve(
             })
             // Preflight requests carry no key; CORS answers them first.
             .wrap(cors)
+            .wrap_fn(move |req, srv| crate::local_cors::guard_host(req, srv, bound_port))
             // Malformed input is reported in the same shape as every other error.
             .app_data(web::JsonConfig::default().error_handler(|error, _| {
                 let response = json_error("INVALID_BODY", &error.to_string(), 400);
@@ -2464,6 +2680,7 @@ pub fn configure_api(cfg: &mut web::ServiceConfig) {
         .service(api_delete_file)
         .service(api_copy_file)
         .service(api_update_file)
+        .service(api_begin_upload_batch)
         .service(api_upload_file)
         .service(api_list_folders)
         .service(api_create_folder)

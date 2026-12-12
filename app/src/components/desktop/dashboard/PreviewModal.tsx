@@ -1,3 +1,4 @@
+import { sanitizeDisplayName } from '../../../utils/displayName';
 import { useModalFocus } from '../../../hooks/useModalFocus';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, File, Maximize, Scan, X, ZoomIn, ZoomOut } from 'lucide-react';
@@ -5,7 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { TelegramFile } from '../../../types';
-import { isImageFile } from '../../../utils';
+import { isImageFile, isRarFile } from '../../../utils';
 import { isAndroidPlatform } from '../../../utils/platform';
 import { useSettings } from '../../../context/SettingsContext';
 import { userFacingError } from '../../../services/userFacingError';
@@ -83,6 +84,7 @@ export function PreviewModal({
     const latestRequestRef = useRef(0);
     const currentFileIdRef = useRef(file.id);
     currentFileIdRef.current = file.id;
+    const externalArchive = isRarFile(file.name) || /\.tar$/i.test(file.name);
     const imagePreview = isImageFile(file.name);
     const heicPreview = !isAndroidPlatform && /\.hei[cf]$/i.test(file.name);
     const imageViewportRef = useRef<HTMLDivElement>(null);
@@ -193,6 +195,15 @@ export function PreviewModal({
 
     useEffect(() => {
         const requestId = ++latestRequestRef.current;
+        // External-only archives must not consume bandwidth until the user acts.
+        if (externalArchive) {
+            setThumbnailSrc(null);
+            setFullSrc(null);
+            setFullReady(false);
+            setLoading(false);
+            setError(null);
+            return;
+        }
         if (localPath && !heicPreview) {
             setThumbnailSrc(null); setFullSrc(convertFileSrc(localPath));
             setFullReady(false); setLoading(imagePreview); setProgress(100); setError(null);
@@ -243,7 +254,7 @@ export function PreviewModal({
             setError(heicPreview ? t('workspace.preview_failed') : userFacingError(loadError, t));
             setLoading(false);
         });
-    }, [file.id, file.name, activeFolderId, imagePreview, heicPreview, fitImage, localPath]);
+    }, [file.id, file.name, activeFolderId, imagePreview, heicPreview, externalArchive, fitImage, localPath]);
 
     // Prefetch only the likely next image, after the current one is fully decoded and
     // the browser is idle. Avoid speculative downloads when a bandwidth cap is active.
@@ -452,7 +463,7 @@ export function PreviewModal({
     }, [onClose, onNext, onPrev, imagePreview, zoomImageTo, fitImage, showActualImageSize, panImageBy]);
 
     return (
-        <div ref={viewerRef} role="dialog" aria-modal="true" aria-label={file.name} className="viewer-overlay fixed inset-0 z-[150] flex items-center justify-center p-4" onClick={onClose}>
+        <div ref={viewerRef} role="dialog" aria-modal="true" aria-label={sanitizeDisplayName(file.name)} className="viewer-overlay fixed inset-0 z-[150] flex items-center justify-center p-4" onClick={onClose}>
             <div className="relative flex max-h-screen w-full max-w-5xl flex-col items-center justify-center" onClick={(event) => event.stopPropagation()}>
                 <button
                     onClick={onPrev}
@@ -530,7 +541,7 @@ export function PreviewModal({
                                     transition: imageInteracting ? 'none' : 'transform 160ms ease-out, opacity 200ms',
                                     willChange: 'transform',
                                 }}
-                                alt={file.name}
+                                alt={sanitizeDisplayName(file.name)}
                                 onLoad={(event) => {
                                     const image = event.currentTarget;
                                     const loadedFileId = file.id;
@@ -626,16 +637,16 @@ export function PreviewModal({
                     </div>
                 )}
 
-                {!error && !imagePreview && !loading && fullSrc && (
+                {!error && !imagePreview && !loading && (fullSrc || externalArchive) && (
                     <div className="viewer-panel max-w-md p-6 text-center text-white">
                         <File className="mx-auto mb-3 h-10 w-10 text-app-accent" />
-                        <h3 className="truncate text-app-title font-medium" title={file.name}>{file.name}</h3>
+                        <h3 className="truncate text-app-title font-medium" title={sanitizeDisplayName(file.name)}><bdi dir="auto">{sanitizeDisplayName(file.name)}</bdi></h3>
                         <p className="mt-2 text-ui text-white/60">{i18n.t('viewer.preview_unsupported')}</p>
-                        <p className="mt-4 text-badge text-white/40">{i18n.t('viewer.file_type')} {file.name.split('.').pop()}</p>
+                        <p className="mt-4 text-badge text-white/40">{i18n.t('viewer.file_type')} <bdi dir="auto">{sanitizeDisplayName(file.name).split('.').pop()}</bdi></p>
                     </div>
                 )}
 
-                {heicPreview && <div className="viewer-toolbar absolute -top-12 flex gap-2 text-white">
+                {(heicPreview || externalArchive) && <div className={externalArchive ? "viewer-toolbar mt-2 flex gap-2 text-white" : "viewer-toolbar absolute -top-12 flex gap-2 text-white"}>
                     <button type="button" className="viewer-control" onClick={() => {
                         void (localPath ? Promise.resolve(localPath) : invoke<string>('cmd_get_preview', {messageId: file.id, folderId: activeFolderId}))
                             .then(path => invoke('cmd_open_file_externally', {path})).catch(error => setError(userFacingError(error, t)));
@@ -643,7 +654,7 @@ export function PreviewModal({
                     {onDownload && <button type="button" className="viewer-control" onClick={onDownload}>{t('files.download')}</button>}
                 </div>}
                 <div className="viewer-toolbar absolute -bottom-11 max-w-[min(80vw,40rem)] px-3 py-1.5 text-metadata text-white/70">
-                    <span className="min-w-0 truncate" title={file.name}>{file.name}</span>
+                    <span className="min-w-0 truncate" title={sanitizeDisplayName(file.name)}><bdi dir="auto">{sanitizeDisplayName(file.name)}</bdi></span>
                     {typeof currentIndex === 'number' && typeof totalItems === 'number' && totalItems > 0 && (
                         <span className="ms-2 shrink-0 tabular-nums text-white/45">{currentIndex + 1}/{totalItems}</span>
                     )}

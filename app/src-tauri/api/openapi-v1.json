@@ -3,7 +3,7 @@
   "info": {
     "title": "Telegram Drive local REST API",
     "version": "1.0.0",
-    "description": "Served by the desktop application on the loopback interface while the REST API is enabled in Settings. Every route except the health check and this document requires X-API-Key. Cold folder reads walk history once and retain the newest 50,000 files; larger folders return complete:false. Recent snapshots can be reused for 30 seconds; recently used folders catch up every 30 seconds. Verified own uploads request destination-only catch-up, and existing-ID mutations use targeted verification. External edits and deletions use a shared, bounded rotating audit (25 lookup batches per rolling minute); offline periods and FLOOD waits suspend detection. Timestamps are RFC 3339 in UTC. Routes that would expose plaintext refuse encrypted files."
+    "description": "Served by the desktop application on the loopback interface while the REST API is enabled in Settings. Every route except the health check and this document requires X-API-Key. Cold folder reads walk history once and retain the newest 50,000 files; larger folders return complete:false. Recent snapshots can be reused for 30 seconds; recently used folders catch up every 30 seconds. Verified own uploads request destination-only catch-up, and existing-ID mutations use targeted verification. External edits and deletions use a shared, bounded rotating audit (25 lookup batches per rolling minute); offline periods and FLOOD waits suspend detection. Timestamps are RFC 3339 in UTC. Routes that would expose plaintext refuse encrypted files. TDMP1 lists one virtual item per manifest and hides raw slices. Direct access or mutation of TDMP1 objects is unsupported and returns 409 MULTIPART_UNAVAILABLE."
   },
   "servers": [
     {
@@ -360,7 +360,19 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Upload-Batch",
+            "required": false,
+            "description": "Opaque token from POST /api/v1/upload-batches. A stale or invalid token returns 409 ACCOUNT_CHANGED before file staging.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            }
+          }
+        ]
       }
     },
     "/api/v1/files/search": {
@@ -403,7 +415,9 @@
             "headers": {
               "X-Inventory-Complete": {
                 "description": "True when every requested folder was fully inspected. False means that older files may lie outside the retained inventory.",
-                "schema": { "type": "boolean" }
+                "schema": {
+                  "type": "boolean"
+                }
               }
             },
             "content": {
@@ -464,6 +478,7 @@
       "post": {
         "operationId": "bulkFiles",
         "summary": "Delete, move or archive several files",
+        "description": "Encrypted files support delete and move. A move verifies each forwarded document and records its recovery metadata at the destination before deleting the originals. If verification fails, inspect both locations before retrying. Archive refuses encrypted files.",
         "requestBody": {
           "required": true,
           "content": {
@@ -667,7 +682,7 @@
       "patch": {
         "operationId": "updateFile",
         "summary": "Rename or move a file",
-        "description": "Refused for encrypted files.",
+        "description": "To move an encrypted file, set folder_id and omit name. The vault can stay locked. The destination document and recovery metadata are verified before removing the original. Any encrypted caption rename, including a combined move and rename, returns 409 ENCRYPTED_UPDATE_UNAVAILABLE.",
         "parameters": [
           {
             "name": "message_id",
@@ -1424,7 +1439,9 @@
             "headers": {
               "X-Inventory-Complete": {
                 "description": "True when every requested folder was fully inspected. False means that older files may lie outside the retained inventory.",
-                "schema": { "type": "boolean" }
+                "schema": {
+                  "type": "boolean"
+                }
               }
             },
             "content": {
@@ -1691,7 +1708,7 @@
     "/api/v1/storage/duplicates": {
       "get": {
         "operationId": "duplicateFiles",
-        "summary": "Files with the same uploaded name and size",
+        "summary": "Verified content matches and possible duplicates with the same uploaded name and size",
         "parameters": [
           {
             "name": "refresh",
@@ -1709,7 +1726,9 @@
             "headers": {
               "X-Inventory-Complete": {
                 "description": "True when every requested folder was fully inspected. False means that older files may lie outside the retained inventory.",
-                "schema": { "type": "boolean" }
+                "schema": {
+                  "type": "boolean"
+                }
               }
             },
             "content": {
@@ -1752,6 +1771,48 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/upload-batches": {
+      "post": {
+        "operationId": "beginUploadBatch",
+        "summary": "Bind a recursive upload batch to the active account generation",
+        "description": "Returns an opaque private token with a 24-hour lifetime. Supply X-Upload-Batch on every file POST. Switching accounts, returning to the same account, or restarting the REST server invalidates the token. At most 256 live grants are admitted.",
+        "responses": {
+          "200": {
+            "description": "Account-bound upload token. Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "token",
+                    "expires_in_seconds"
+                  ],
+                  "properties": {
+                    "token": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    "expires_in_seconds": {
+                      "type": "integer",
+                      "const": 86400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid API key"
+          },
+          "409": {
+            "description": "No account or account changed"
+          },
+          "429": {
+            "description": "Too many live batches"
           }
         }
       }
@@ -1860,9 +1921,19 @@
             "format": "date-time",
             "description": "RFC 3339 in UTC."
           },
+          "is_multipart": {
+            "type": "boolean",
+            "description": "True for a TDMP1 virtual file. Its ID is the manifest message."
+          },
+          "part_count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 128,
+            "description": "Number of slices in a readable TDMP1 manifest. Omitted for locked items."
+          },
           "encrypted": {
             "type": "boolean",
-            "description": "Stored as an encrypted envelope. Its name, type and size describe the envelope, not the original file."
+            "description": "Protected single documents expose envelope information only. Protected TDMP1 files appear as locked placeholders."
           }
         }
       },
@@ -2223,6 +2294,18 @@
           "size": {
             "type": "integer",
             "format": "int64"
+          },
+          "match_kind": {
+            "type": "string",
+            "enum": [
+              "exact_hash",
+              "name_and_size"
+            ]
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Only returned for exact content matches between verified plaintext documents."
           },
           "files": {
             "type": "array",

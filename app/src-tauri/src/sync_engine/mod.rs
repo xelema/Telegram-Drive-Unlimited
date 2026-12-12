@@ -4,6 +4,8 @@ pub mod planner;
 pub mod policy;
 pub mod preview;
 pub mod readiness;
+mod state;
+use state::StateBatch;
 pub mod watcher;
 
 #[cfg(feature = "native-e2e")]
@@ -82,6 +84,7 @@ pub struct SyncEngine {
     task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) operation_lock: AsyncMutex<()>,
     pub(crate) reconfigure_lock: AsyncMutex<()>,
+    profile_paused: AtomicBool,
     pub(crate) preview_receipts: Mutex<HashMap<String, preview::PreviewReceipt>>,
     active_transfer: Arc<Mutex<Option<ActiveSyncTransfer>>>,
 }
@@ -123,6 +126,7 @@ impl SyncEngine {
             task: Mutex::new(None),
             operation_lock: AsyncMutex::new(()),
             reconfigure_lock: AsyncMutex::new(()),
+            profile_paused: AtomicBool::new(false),
             preview_receipts: Mutex::new(HashMap::new()),
             active_transfer: Arc::new(Mutex::new(None)),
         }
@@ -163,7 +167,40 @@ impl SyncEngine {
         Some(active.transfer_id)
     }
 
+    pub(crate) async fn pause_for_profile(&self) -> Result<(), String> {
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        self.profile_paused.store(true, Ordering::Release);
+        self.app_handle
+            .state::<TelegramState>()
+            .sync_readiness
+            .invalidate();
+        self.shutdown_and_wait().await?;
+        let _operation = self.operation_lock.lock().await;
+        self.preview_receipts
+            .lock()
+            .map_err(|_| "Sync preview lock poisoned")?
+            .clear();
+        *self.status.write().await = SyncStatus::default();
+        Ok(())
+    }
+
+    pub(crate) async fn resume_profile(&self) -> Result<(), String> {
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        self.profile_paused.store(false, Ordering::Release);
+        self.start_locked().await
+    }
+
     pub async fn start(&self) -> Result<(), String> {
+        let _reconfigure = self.reconfigure_lock.lock().await;
+        self.start_locked().await
+    }
+
+    // Startup and commands that reconfigure mappings must obey the same
+    // barrier as a profile switch, including when startup has been delayed.
+    pub(crate) async fn start_locked(&self) -> Result<(), String> {
+        if self.profile_paused.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let settings = load_settings(self.db.clone()).await?;
         let pairs = load_pairs(self.db.clone(), false).await?;
         if !settings.enabled {
@@ -293,7 +330,7 @@ impl SyncEngine {
     pub async fn restart(&self) -> Result<(), String> {
         let _reconfigure = self.reconfigure_lock.lock().await;
         self.shutdown_and_wait().await?;
-        self.start().await
+        self.start_locked().await
     }
 }
 
@@ -678,10 +715,19 @@ async fn count_conflicts(db: &DbConnection) -> Result<usize, String> {
     .await
 }
 
+/// Comparisons use NFC and Telegram's separator. TreeEntry retains the
+/// spelling from the local filesystem for I/O and collision detection.
+pub(crate) fn canonical_sync_key(rel: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    rel.nfc()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect()
+}
+
 fn hash_file(path: &Path) -> Result<String, String> {
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
         if read == 0 {
@@ -729,7 +775,7 @@ fn recorded_local_files(synced: &SyncedTree) -> HashMap<String, RecordedLocalFil
         .filter_map(|entry| {
             let hash = entry.local_hash.clone().filter(|hash| !hash.is_empty())?;
             Some((
-                entry.relative_path.clone(),
+                canonical_sync_key(&entry.relative_path),
                 RecordedLocalFile {
                     file_size: entry.file_size,
                     modified_at: entry.local_mtime,
@@ -764,6 +810,8 @@ pub(crate) async fn scan_local(
         let entries = walkdir::WalkDir::new(&canonical_root).follow_links(false).into_iter().filter_entry(|entry| {
             if entry.depth() == 0 { return true; }
             let relative = entry.path().strip_prefix(&canonical_root).unwrap_or(entry.path()).components().map(|component| component.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            if relative.contains('\\') { return true; }
+            let relative = canonical_sync_key(&relative);
             !(preferences.ignores(&relative) || (entry.file_type().is_dir() && preferences.ignores(&format!("{relative}/"))))
         });
         for entry in entries {
@@ -800,7 +848,15 @@ pub(crate) async fn scan_local(
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|value| value.as_secs() as i64);
-            let previous = recorded.get(&relative_path);
+            if relative_path.contains('\\') {
+                return Err("A local filename contains a reserved sync path separator".into());
+            }
+            let key = canonical_sync_key(&relative_path);
+            if let Some(existing) = scan.tree.get_mut(&key) {
+                existing.ambiguous = true;
+                continue;
+            }
+            let previous = recorded.get(&key);
             let metadata_matches = previous.is_some_and(|previous| {
                 previous.file_size == metadata.len()
                     && previous.modified_at.is_some()
@@ -819,64 +875,29 @@ pub(crate) async fn scan_local(
                 }
             };
             let tree_entry = TreeEntry {
-                relative_path: relative_path.clone(),
+                ambiguous: false,
+                relative_path,
                 hash,
                 file_size: metadata.len(),
                 modified_at,
                 message_id: None,
+                publication_identity: None,
             };
             if previous.is_some_and(|previous| previous.hash == tree_entry.hash)
                 && !metadata_matches
                 && settled_mtime(modified_at, now).is_some()
             {
-                scan.refresh_metadata.push(tree_entry.clone());
+                scan.refresh_metadata.push(TreeEntry {
+                    relative_path: key.clone(),
+                    ..tree_entry.clone()
+                });
             }
-            scan.tree.insert(relative_path, tree_entry);
+            scan.tree.insert(key, tree_entry);
         }
         Ok(scan)
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-/// Record the current size and modification time of files whose content is
-/// unchanged, so the incremental scanner can skip hashing them next time.
-async fn refresh_local_metadata(
-    db: &DbConnection,
-    pair_id: i64,
-    entries: Vec<TreeEntry>,
-) -> Result<(), String> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    crate::db::with_connection(db.clone(), move |connection| {
-        let mut statement = connection
-            .prepare(
-                "UPDATE sync_state SET file_size = ?, local_mtime = ? WHERE pair_id = ? AND relative_path = ? AND local_hash = ? AND sync_status = 'synced'",
-            )
-            .map_err(|error| error.to_string())?;
-        for entry in &entries {
-            statement.reset().map_err(|error| error.to_string())?;
-            statement
-                .bind((1, entry.file_size as i64))
-                .map_err(|error| error.to_string())?;
-            statement
-                .bind::<(usize, Option<i64>)>((2, entry.modified_at))
-                .map_err(|error| error.to_string())?;
-            statement
-                .bind((3, pair_id))
-                .map_err(|error| error.to_string())?;
-            statement
-                .bind((4, entry.relative_path.as_str()))
-                .map_err(|error| error.to_string())?;
-            statement
-                .bind((5, entry.hash.as_str()))
-                .map_err(|error| error.to_string())?;
-            statement.next().map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    })
-    .await
 }
 
 fn is_safe_relative(path: &str) -> bool {
@@ -888,13 +909,65 @@ fn is_safe_relative(path: &str) -> bool {
             .all(|component| !component.is_empty() && component != "." && component != "..")
 }
 
+fn is_multipart(file: &RemoteFile) -> bool {
+    crate::multipart::classify(
+        file.document_name.as_deref().unwrap_or_default(),
+        &file.caption,
+    ) != crate::multipart::Kind::Ordinary
+}
+
+#[derive(Default)]
+pub(crate) struct RemoteScan {
+    tree: FileTree,
+    multipart: std::collections::HashSet<i32>,
+}
+
+impl RemoteScan {
+    fn skip(&mut self, file: &RemoteFile) -> bool {
+        if !is_multipart(file) {
+            return false;
+        }
+        self.multipart.insert(file.message_id);
+        true
+    }
+
+    // Dropping a message alone would make a previously mapped path look
+    // deleted. Exclude both copies and the baseline before *any* planning.
+    // Remember that exclusion even if the multipart message later vanishes.
+    fn exclude(&mut self, local: &mut FileTree, synced: &mut SyncedTree) -> Vec<String> {
+        let mut newly_skipped = Vec::new();
+        synced.retain(|path, entry| {
+            if entry
+                .message_id
+                .is_some_and(|id| self.multipart.contains(&id))
+            {
+                if entry.sync_status != "multipart_skipped" {
+                    newly_skipped.push(path.clone());
+                }
+                local.remove(path);
+                self.tree.remove(path);
+                false
+            } else if entry.sync_status == "multipart_skipped" {
+                // An ordinary remote item reappearing here needs a new
+                // baseline, never the old hashes or deletion history.
+                if !self.tree.contains_key(path) {
+                    local.remove(path);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        newly_skipped
+    }
+}
 async fn scan_remote(
     app: &tauri::AppHandle,
     pair: &SyncPair,
     synced: &SyncedTree,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     account: &crate::workspace::AccountGuard,
-) -> Result<FileTree, String> {
+) -> Result<RemoteScan, String> {
     let mut attempt = 0u32;
     loop {
         account.validate()?;
@@ -996,20 +1069,24 @@ fn remote_relative_path(file: &RemoteFile, known_paths: &HashMap<i32, String>) -
     // one was not uploaded by sync and is left alone rather than synced under
     // a meaningless or shared name.
     if is_protected(file) {
-        return file.sync_path.clone().filter(|path| is_safe_relative(path));
+        return file
+            .sync_path
+            .clone()
+            .filter(|path| is_safe_relative(&canonical_sync_key(path)));
     }
-    if is_safe_relative(&file.caption) {
+    if is_safe_relative(&canonical_sync_key(&file.caption)) {
         return Some(file.caption.clone());
     }
     let name = file
         .document_name
         .clone()
         .unwrap_or_else(|| photo_file_name(file.message_id));
-    is_safe_relative(&name).then_some(name)
+    is_safe_relative(&canonical_sync_key(&name)).then_some(name)
 }
 
 fn remote_tree_entry(file: &RemoteFile, relative_path: String) -> TreeEntry {
     TreeEntry {
+        ambiguous: false,
         relative_path,
         hash: remote_fingerprint(
             file.file_size,
@@ -1023,6 +1100,12 @@ fn remote_tree_entry(file: &RemoteFile, relative_path: String) -> TreeEntry {
         file_size: file.plaintext_size.unwrap_or(file.file_size),
         modified_at: Some(file.edited_at.unwrap_or(file.created_at)),
         message_id: Some(file.message_id),
+        publication_identity: crate::upload_publication::PublicationProof {
+            message_id: file.message_id,
+            document_id: file.media_id,
+            stored_size: file.file_size,
+        }
+        .identity(),
     }
 }
 
@@ -1037,8 +1120,13 @@ fn insert_remote_file(
     let Some(relative_path) = remote_relative_path(file, known_paths) else {
         return Ok(());
     };
-    if let Some(existing) = tree.get(&relative_path) {
-        if preferences.ignores(&relative_path) {
+    let key = canonical_sync_key(&relative_path);
+    if let Some(existing) = tree.get_mut(&key) {
+        if existing.relative_path != relative_path || existing.ambiguous {
+            existing.ambiguous = true;
+            return Ok(());
+        }
+        if preferences.ignores(&key) {
             return Ok(());
         }
         return Err(format!(
@@ -1047,10 +1135,7 @@ fn insert_remote_file(
             file.message_id
         ));
     }
-    tree.insert(
-        relative_path.clone(),
-        remote_tree_entry(file, relative_path),
-    );
+    tree.insert(key, remote_tree_entry(file, relative_path));
     Ok(())
 }
 
@@ -1062,16 +1147,19 @@ pub(crate) fn build_remote_tree(
     files: &[RemoteFile],
     synced: &SyncedTree,
     preferences: &policy::SyncPreferences,
-) -> Result<FileTree, String> {
+) -> Result<RemoteScan, String> {
     if files.len() > MAX_REMOTE_FILES {
         return Err(format!(
             "Telegram channel contains more than {MAX_REMOTE_FILES} file messages; sync paused rather than building an unsafe remote tree"
         ));
     }
     let known_paths = known_message_paths(synced);
-    let mut tree = FileTree::new();
+    let mut tree = RemoteScan::default();
     for file in files {
-        insert_remote_file(&mut tree, file, &known_paths, preferences)?;
+        if tree.skip(file) {
+            continue;
+        }
+        insert_remote_file(&mut tree.tree, file, &known_paths, preferences)?;
     }
     Ok(tree)
 }
@@ -1245,13 +1333,16 @@ async fn scan_remote_once(
     synced: &SyncedTree,
     account: &crate::workspace::AccountGuard,
     shutdown: &tokio::sync::watch::Receiver<bool>,
-) -> Result<FileTree, String> {
+) -> Result<RemoteScan, String> {
     #[cfg(feature = "native-e2e")]
     if let Some(fixture) = app.try_state::<Arc<native_fixture::NativeSyncFixture>>() {
         if *shutdown.borrow() {
             return Err("Folder sync shutdown requested".into());
         }
-        return fixture.scan(pair, account).await;
+        return fixture.scan(pair, account).await.map(|tree| RemoteScan {
+            tree,
+            ..Default::default()
+        });
     }
     let telegram = app.state::<TelegramState>();
     let client = telegram.client.lock().await.clone().ok_or(
@@ -1263,7 +1354,7 @@ async fn scan_remote_once(
     let mut protected = ProtectedPathResolver::new(app, account, &client, pair.channel_id).await?;
     let mut unidentified = 0usize;
     let mut messages = client.iter_messages(&peer);
-    let mut tree = FileTree::new();
+    let mut tree = RemoteScan::default();
     let mut scanned_files = 0usize;
     while let Some(message) = messages.next().await.map_err(|error| error.to_string())? {
         account.validate()?;
@@ -1281,6 +1372,9 @@ async fn scan_remote_once(
                 "Telegram channel contains more than {MAX_REMOTE_FILES} file messages; sync paused rather than building an unsafe remote tree"
             ));
         }
+        if tree.skip(&file) {
+            continue;
+        }
         if is_protected(&file) && !known_paths.contains_key(&file.message_id) {
             match protected.place(&message, &file).await? {
                 ProtectedPlacement::Known(metadata) => {
@@ -1294,7 +1388,7 @@ async fn scan_remote_once(
                 ProtectedPlacement::Deferred => unidentified += 1,
             }
         }
-        insert_remote_file(&mut tree, &file, &known_paths, &pair.preferences)?;
+        insert_remote_file(&mut tree.tree, &file, &known_paths, &pair.preferences)?;
     }
     account.validate()?;
     // Planning without these files could upload a second copy of each. The
@@ -1350,12 +1444,15 @@ async fn fetch_uploaded_entries(
 pub(crate) fn uploaded_tree(uploads: &[(String, i32)], files: &[RemoteFile]) -> FileTree {
     let mut tree = FileTree::new();
     for file in files {
+        if is_multipart(file) {
+            continue;
+        }
         if let Some((relative_path, _)) = uploads
             .iter()
             .find(|(_, message_id)| *message_id == file.message_id)
         {
             tree.insert(
-                relative_path.clone(),
+                canonical_sync_key(relative_path),
                 remote_tree_entry(file, relative_path.clone()),
             );
         }
@@ -1379,6 +1476,9 @@ fn remote_fingerprint(
 }
 
 fn message_fingerprint(message: &grammers_client::types::Message) -> Result<String, String> {
+    if crate::multipart::kind(message) != crate::multipart::Kind::Ordinary {
+        return Err("multipart_skipped".into());
+    }
     let media = message
         .media()
         .ok_or("The remote file has no downloadable media")?;
@@ -1424,88 +1524,105 @@ enum CleanupAction {
     PreserveOld,
 }
 
-fn cleanup_action(old_exists: bool, new_exists: bool, old_unchanged: bool) -> CleanupAction {
-    match (old_exists, new_exists, old_unchanged) {
-        (false, _, _) => CleanupAction::AlreadyGone,
-        (true, true, true) => CleanupAction::DeleteOld,
-        (true, _, _) => CleanupAction::PreserveOld,
+fn cleanup_action(item: &config::PendingCleanup, files: &[RemoteFile]) -> CleanupAction {
+    let old = files
+        .iter()
+        .find(|file| file.message_id == item.old_message_id);
+    let Some(old) = old else {
+        return CleanupAction::AlreadyGone;
+    };
+    let old_unchanged = item.old_remote_hash.as_ref().is_some_and(|expected| {
+        &remote_tree_entry(old, item.relative_path.clone()).hash == expected
+    });
+    let replacement_verified = files
+        .iter()
+        .find(|file| file.message_id == item.new_message_id)
+        .filter(|file| !is_multipart(file))
+        .and_then(|file| remote_tree_entry(file, item.relative_path.clone()).publication_identity)
+        .zip(item.new_document_identity.as_ref())
+        .is_some_and(|(actual, expected)| actual == *expected);
+    if old_unchanged && replacement_verified {
+        CleanupAction::DeleteOld
+    } else {
+        CleanupAction::PreserveOld
     }
 }
 
-/// Retry publication cleanup before scanning a channel, so a temporary error
-/// cannot turn the application's own superseded versions into a permanent
-/// duplicate-path failure. The journal is persisted before deleting anything.
+/// Retry cleanup only while the original and the published replacement still
+/// match their durable proofs. Legacy records preserve both copies for review.
 async fn retry_pending_cleanup(
     app: &tauri::AppHandle,
     db: &DbConnection,
     pair: &SyncPair,
     account: &crate::workspace::AccountGuard,
 ) -> Result<(), String> {
-    replay_pending_cleanup(db, pair.id, |item| async move {
+    cleanup_with(
+        db,
+        pair.id,
+        account,
+        |item| async move {
+            let telegram = app.state::<TelegramState>();
+            let client = telegram
+                .client
+                .lock()
+                .await
+                .clone()
+                .ok_or("Telegram is offline; replacement cleanup will retry when connected")?;
+            let peer = resolve_peer(&client, Some(pair.channel_id), &telegram.peer_cache).await?;
+            let messages = client
+                .get_messages_by_id(&peer, &[item.old_message_id, item.new_message_id])
+                .await
+                .map_err(|error| {
+                    format!("Uploaded replacement is preserved; cleanup will retry: {error}")
+                })?;
+            Ok(messages
+                .iter()
+                .flatten()
+                .filter_map(remote_file_from_message)
+                .collect())
+        },
+        |id| executor::delete_remote(app, pair.channel_id, id, account),
+    )
+    .await
+}
+
+/// The Telegram transport is supplied by the caller. The durable decisions
+/// and writes are the same for production and process-based controlled journeys.
+pub(crate) async fn cleanup_with<Inspect, InspectFuture, Delete, DeleteFuture>(
+    db: &DbConnection,
+    pair_id: i64,
+    account: &crate::workspace::AccountGuard,
+    mut inspect: Inspect,
+    mut delete: Delete,
+) -> Result<(), String>
+where
+    Inspect: FnMut(config::PendingCleanup) -> InspectFuture,
+    InspectFuture: std::future::Future<Output = Result<Vec<RemoteFile>, String>>,
+    Delete: FnMut(i32) -> DeleteFuture,
+    DeleteFuture: std::future::Future<Output = Result<(), String>>,
+{
+    let mut pending = config::load_pending_cleanup(db.clone(), pair_id).await?;
+    while let Some(item) = pending.first().cloned() {
         account.validate()?;
-        let telegram = app.state::<TelegramState>();
-        let client = telegram
-            .client
-            .lock()
-            .await
-            .clone()
-            .ok_or("Telegram is offline; replacement cleanup will retry when connected")?;
-        let peer = resolve_peer(&client, Some(pair.channel_id), &telegram.peer_cache).await?;
-        let messages = client
-            .get_messages_by_id(&peer, &[item.old_message_id, item.new_message_id])
-            .await
-            .map_err(|error| {
-                format!("Uploaded replacement is preserved; cleanup will retry: {error}")
-            })?;
-        let old_exists = messages
-            .iter()
-            .flatten()
-            .any(|message| message.id() == item.old_message_id);
-        let new_exists = messages
-            .iter()
-            .flatten()
-            .any(|message| message.id() == item.new_message_id && message.media().is_some());
-        let old_unchanged = messages.iter().flatten().find(|message| message.id() == item.old_message_id)
-            .and_then(|message| message_fingerprint(message).ok()).zip(item.old_remote_hash.as_ref())
-            .is_some_and(|(actual, expected)| actual == *expected);
-        let action = cleanup_action(old_exists, new_exists, old_unchanged);
-        let preserve_old = action == CleanupAction::PreserveOld;
+        let files = inspect(item.clone()).await?;
+        account.validate()?;
+        let action = cleanup_action(&item, &files);
         match action {
-            CleanupAction::DeleteOld => {
-                account.validate()?;
-                executor::delete_remote(app, pair.channel_id, item.old_message_id, account)
-                    .await
-                    .map_err(|error| {
-                        format!("Uploaded replacement is preserved; cleanup will retry: {error}")
-                    })?;
-            }
+            CleanupAction::DeleteOld => delete(item.old_message_id).await?,
             CleanupAction::PreserveOld => {
-                set_state_status(db, pair.id, &item.relative_path, "conflict").await?;
-                log_sync(db.clone(), Some(pair.id), "conflict".into(), Some(item.relative_path.clone()), Some("The previous remote file changed or its replacement disappeared before cleanup; the previous copy was preserved".into())).await;
+                let mut state = StateBatch::new(pair_id);
+                state.status(&item.relative_path, "conflict");
+                state.commit(db).await?;
+                log_sync(db.clone(), Some(pair_id), "conflict".into(), Some(item.relative_path.clone()),
+                    Some("A remote replacement could not be verified before cleanup; both available copies were preserved".into())).await;
             }
             CleanupAction::AlreadyGone => {}
         }
         account.validate()?;
-        Ok(preserve_old)
-    }).await
-}
-
-async fn replay_pending_cleanup<F, Fut>(
-    db: &DbConnection,
-    pair_id: i64,
-    mut perform: F,
-) -> Result<(), String>
-where
-    F: FnMut(config::PendingCleanup) -> Fut,
-    Fut: std::future::Future<Output = Result<bool, String>>,
-{
-    let mut pending = config::load_pending_cleanup(db.clone(), pair_id).await?;
-    while let Some(item) = pending.first().cloned() {
-        let preserve_old = perform(item).await?;
         pending.remove(0);
         config::save_pending_cleanup(db.clone(), pair_id, &pending).await?;
-        if preserve_old {
-            return Err("A previous remote file changed or its replacement disappeared before cleanup. Both available copies were preserved; review the conflict".into());
+        if action == CleanupAction::PreserveOld {
+            return Err("A remote replacement could not be verified before cleanup. Both available copies were preserved; review the conflict".into());
         }
     }
     Ok(())
@@ -1525,8 +1642,15 @@ pub(crate) async fn load_synced_tree(
     let mut tree = SyncedTree::new();
     while statement.next().map_err(|error| error.to_string())? == State::Row {
         let relative_path: String = statement.read(0).map_err(|error| error.to_string())?;
+        let key = canonical_sync_key(&relative_path);
+        if !is_safe_relative(&key) {
+            return Err("Unsafe historical sync path. Review the mapping before continuing.".into());
+        }
+        if tree.contains_key(&key) {
+            return Err(format!("case_collision: Ambiguous historical sync records for '{key}'; all records preserved"));
+        }
         tree.insert(
-            relative_path.clone(),
+            key,
             SyncedEntry {
                 relative_path,
                 local_hash: statement.read::<Option<String>, _>(1).ok().flatten(),
@@ -1547,118 +1671,9 @@ pub(crate) async fn load_synced_tree(
     }).await
 }
 
-async fn upsert_state(
-    db: &DbConnection,
-    pair_id: i64,
-    path: &str,
-    local: Option<&TreeEntry>,
-    remote: Option<&TreeEntry>,
-    status: &str,
-) -> Result<(), String> {
-    let path = path.to_string();
-    let local = local.cloned();
-    let remote = remote.cloned();
-    let status = status.to_string();
-    crate::db::with_connection(db.clone(), move |connection| {
-    let mut statement = connection.prepare(
-        "INSERT INTO sync_state (pair_id, relative_path, local_hash, remote_hash, file_size, local_mtime, remote_date, message_id, sync_status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(pair_id, relative_path) DO UPDATE SET local_hash=excluded.local_hash, remote_hash=excluded.remote_hash, file_size=excluded.file_size, local_mtime=excluded.local_mtime, remote_date=excluded.remote_date, message_id=excluded.message_id, sync_status=excluded.sync_status",
-    ).map_err(|error| error.to_string())?;
-    statement
-        .bind((1, pair_id))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind((2, path.as_str()))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind::<(usize, Option<&str>)>((3, local.as_ref().map(|entry| entry.hash.as_str())))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind::<(usize, Option<&str>)>((4, remote.as_ref().map(|entry| entry.hash.as_str())))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind((
-            5,
-            local
-                .as_ref()
-                .or(remote.as_ref())
-                .map(|entry| entry.file_size as i64)
-                .unwrap_or(0),
-        ))
-        .map_err(|error| error.to_string())?;
-    // A timestamp from the last couple of seconds is not recorded: a later
-    // edit within the same second would otherwise be mistaken for no change.
-    let settled_local_mtime = settled_mtime(
-        local.as_ref().and_then(|entry| entry.modified_at),
-        crate::app_time::unix_seconds(),
-    );
-    statement
-        .bind::<(usize, Option<i64>)>((6, settled_local_mtime))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind::<(usize, Option<i64>)>((7, remote.as_ref().and_then(|entry| entry.modified_at)))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind::<(usize, Option<i64>)>((8, remote.as_ref().and_then(|entry| entry.message_id).map(i64::from)))
-        .map_err(|error| error.to_string())?;
-    statement
-        .bind((9, status.as_str()))
-        .map_err(|error| error.to_string())?;
-    statement.next().map_err(|error| error.to_string())?;
-    Ok(())
-    }).await
-}
-
-async fn delete_state(db: &DbConnection, pair_id: i64, path: &str) -> Result<(), String> {
-    let path = path.to_string();
-    crate::db::with_connection(db.clone(), move |connection| {
-        let mut statement = connection
-            .prepare("DELETE FROM sync_state WHERE pair_id = ? AND relative_path = ?")
-            .map_err(|error| error.to_string())?;
-        statement
-            .bind((1, pair_id))
-            .map_err(|error| error.to_string())?;
-        statement
-            .bind((2, path.as_str()))
-            .map_err(|error| error.to_string())?;
-        statement.next().map_err(|error| error.to_string())?;
-        Ok(())
-    })
-    .await
-}
-
-async fn set_state_status(
-    db: &DbConnection,
-    pair_id: i64,
-    path: &str,
-    status: &str,
-) -> Result<(), String> {
-    let path = path.to_string();
-    let status = status.to_string();
-    crate::db::with_connection(db.clone(), move |connection| {
-        let mut statement = connection
-            .prepare(
-                "UPDATE sync_state SET sync_status = ? WHERE pair_id = ? AND relative_path = ?",
-            )
-            .map_err(|error| error.to_string())?;
-        statement
-            .bind((1, status.as_str()))
-            .map_err(|error| error.to_string())?;
-        statement
-            .bind((2, pair_id))
-            .map_err(|error| error.to_string())?;
-        statement
-            .bind((3, path.as_str()))
-            .map_err(|error| error.to_string())?;
-        statement.next().map_err(|error| error.to_string())?;
-        Ok(())
-    })
-    .await
-}
-
 /// What one cycle decided before it touches Telegram or the local folder.
 pub(crate) struct PreparedReconciliation {
+    pub multipart_skipped: usize,
     pub local: FileTree,
     pub remote: FileTree,
     pub synced: SyncedTree,
@@ -1680,7 +1695,7 @@ pub(crate) async fn prepare_reconciliation(
     pair: &SyncPair,
     scan_mode: LocalScanMode,
     mut synced: SyncedTree,
-    mut remote: FileTree,
+    mut scan: RemoteScan,
 ) -> Result<PreparedReconciliation, String> {
     let LocalScan {
         tree: mut local,
@@ -1694,45 +1709,51 @@ pub(crate) async fn prepare_reconciliation(
         Some(&synced),
     )
     .await?;
+    let mut state = StateBatch::new(pair.id);
+    state.normalize_keys(&mut synced);
+    let multipart_skipped = scan.multipart.len();
+    for path in scan.exclude(&mut local, &mut synced) {
+        state.status(&path, "multipart_skipped");
+    }
+    let mut remote = scan.tree;
     retain_tree_paths(&mut local, &mut remote, &mut synced, &pair.preferences);
+    let collisions = planner::collision_paths(&local, &remote);
     for vanished_path in synced
         .keys()
         .filter(|path| !local.contains_key(*path) && !remote.contains_key(*path))
     {
-        delete_state(db, pair.id, vanished_path).await?;
+        state.remove(vanished_path);
     }
     // Finish uploads that were journaled but not verified before the engine
     // last stopped, then record files an adopting mapping already shares.
-    let mut baselined = planner::resume_interrupted_uploads(&local, &remote, &mut synced);
+    let mut baselined =
+        planner::resume_interrupted_uploads(&local, &remote, &mut synced, &collisions);
+    for (path, previous) in &synced {
+        if previous.sync_status == "conflict" {
+            state.status(path, "conflict");
+        }
+    }
     if pair.preferences.adopt_matching_files {
-        baselined.extend(planner::adopt_matching_files(&local, &remote, &mut synced));
+        baselined.extend(planner::adopt_matching_files(
+            &local,
+            &remote,
+            &mut synced,
+            &collisions,
+        ));
     }
     for path in &baselined {
-        upsert_state(
-            db,
-            pair.id,
-            path,
-            local.get(path),
-            remote.get(path),
-            "synced",
-        )
-        .await?;
+        state.put(path, local.get(path), remote.get(path), "synced");
     }
-    refresh_local_metadata(
-        db,
-        pair.id,
-        refresh_metadata
-            .into_iter()
-            .filter(|entry| local.contains_key(&entry.relative_path))
-            .collect(),
-    )
-    .await?;
+    state.refresh(refresh_metadata.into_iter().filter(|entry| {
+        local.contains_key(&entry.relative_path) && !collisions.contains(&entry.relative_path)
+    }));
     let operations = planner::plan_for_policy(
         &local,
         &remote,
         &synced,
         &pair.sync_direction,
         pair.preferences.propagate_deletions,
+        &collisions,
     )
     .map_err(|error| error.to_string())?;
     let conflicts = operations
@@ -1743,21 +1764,19 @@ pub(crate) async fn prepare_reconciliation(
         .iter()
         .filter(|operation| matches!(operation, SyncOperation::Conflict { .. }))
     {
-        if synced.contains_key(operation.path()) {
-            set_state_status(db, pair.id, operation.path(), "conflict").await?;
+        let path = operation.path();
+        if synced.contains_key(path) {
+            state.status(path, "conflict");
+        } else if operation.is_collision() {
+            // An alias must not select an arbitrary remote message.
+            state.put(path, None, None, "conflict");
         } else {
-            upsert_state(
-                db,
-                pair.id,
-                operation.path(),
-                local.get(operation.path()),
-                remote.get(operation.path()),
-                "conflict",
-            )
-            .await?;
+            state.put(path, local.get(path), remote.get(path), "conflict");
         }
     }
+    state.commit(db).await?;
     Ok(PreparedReconciliation {
+        multipart_skipped,
         local,
         remote,
         synced,
@@ -1816,6 +1835,7 @@ pub(crate) async fn journal_uploads(
     results: &[executor::ExecutionResult],
 ) -> Result<Vec<(String, i32)>, String> {
     let mut uploads = Vec::new();
+    let mut state = StateBatch::new(pair_id);
     for result in results
         .iter()
         .filter(|result| result.success && result.action == "upload")
@@ -1825,9 +1845,15 @@ pub(crate) async fn journal_uploads(
         else {
             continue;
         };
-        journal_upload(db, pair_id, &result.relative_path, local_entry, message_id).await?;
+        state.receipt(
+            &result.relative_path,
+            local_entry,
+            message_id,
+            result.publication_proof.as_ref(),
+        );
         uploads.push((result.relative_path.clone(), message_id));
     }
+    state.commit(db).await?;
     Ok(uploads)
 }
 
@@ -1839,19 +1865,13 @@ pub(crate) async fn journal_upload(
     relative_path: &str,
     local_entry: &TreeEntry,
     message_id: i32,
+    proof: Option<&crate::upload_publication::PublicationProof>,
 ) -> Result<(), String> {
-    let mut remote_stub = local_entry.clone();
-    remote_stub.message_id = Some(message_id);
-    remote_stub.hash.clear();
-    upsert_state(
-        db,
-        pair_id,
-        relative_path,
-        Some(local_entry),
-        Some(&remote_stub),
-        "syncing",
-    )
-    .await
+    // Each published message needs a durable receipt before the executor
+    // advances or deletes a previous version.
+    let mut state = StateBatch::new(pair_id);
+    state.receipt(relative_path, local_entry, message_id, proof);
+    state.commit(db).await
 }
 
 /// Persist the outcome of every executed operation from the trees the cycle
@@ -1870,6 +1890,7 @@ pub(crate) async fn record_results(
         synced,
         ..
     } = prepared;
+    let mut state = StateBatch::new(pair_id);
     for result in results {
         let path = result.relative_path.as_str();
         if !result.success {
@@ -1891,9 +1912,15 @@ pub(crate) async fn record_results(
                 "error"
             };
             if synced.contains_key(path) {
-                set_state_status(db, pair_id, path, status).await?;
+                state.status(path, status);
+            } else if result
+                .detail
+                .as_deref()
+                .is_some_and(|s| s.starts_with(planner::COLLISION))
+            {
+                state.put(path, None, None, "conflict");
             } else {
-                upsert_state(db, pair_id, path, local.get(path), remote.get(path), status).await?;
+                state.put(path, local.get(path), remote.get(path), status);
             }
             continue;
         }
@@ -1903,15 +1930,19 @@ pub(crate) async fn record_results(
             // guarantees the next cycle sees another local change.
             "upload" => {
                 if let Some(remote_entry) = uploaded.get(path) {
-                    upsert_state(
-                        db,
-                        pair_id,
-                        path,
-                        local.get(path),
-                        Some(remote_entry),
-                        "synced",
-                    )
-                    .await?;
+                    let valid = result.publication_proof.as_ref().is_some_and(|proof| {
+                        proof.message_id == remote_entry.message_id.unwrap_or_default()
+                            && proof.identity().is_some_and(|identity| {
+                                Some(identity) == remote_entry.publication_identity
+                            })
+                    });
+                    // A read-back cannot supply the identity missing from the
+                    // publication response: the media may already be replaced.
+                    if valid {
+                        state.put(path, local.get(path), Some(remote_entry), "synced");
+                    } else {
+                        state.status(path, "conflict");
+                    }
                 }
             }
             "download" => {
@@ -1925,27 +1956,17 @@ pub(crate) async fn record_results(
                         entry
                     })
                 });
-                upsert_state(
-                    db,
-                    pair_id,
-                    path,
-                    verified_download.as_ref(),
-                    remote.get(path),
-                    "synced",
-                )
-                .await?;
+                state.put(path, verified_download.as_ref(), remote.get(path), "synced");
             }
-            "delete_local" | "delete_remote" => delete_state(db, pair_id, path).await?,
+            "delete_local" | "delete_remote" => state.remove(path),
             // `keep_both` and `skip` leave both copies as they were planned.
             _ => match (local.get(path), remote.get(path)) {
-                (None, None) => delete_state(db, pair_id, path).await?,
-                (local_entry, remote_entry) => {
-                    upsert_state(db, pair_id, path, local_entry, remote_entry, "synced").await?
-                }
+                (None, None) => state.remove(path),
+                (local_entry, remote_entry) => state.put(path, local_entry, remote_entry, "synced"),
             },
         }
     }
-    Ok(())
+    state.commit(db).await
 }
 
 async fn reconcile_pair(
@@ -1976,6 +1997,19 @@ async fn reconcile_pair(
             prepared.reused
         );
     }
+    if prepared.multipart_skipped > 0 {
+        log_sync(
+            db.clone(),
+            Some(pair.id),
+            "multipart_skipped".into(),
+            None,
+            Some(format!(
+                "Skipped {} multipart objects",
+                prepared.multipart_skipped
+            )),
+        )
+        .await;
+    }
     if !prepared.baselined.is_empty() {
         log::info!(
             "Folder sync pair {} recorded {} file(s) as already in sync without a transfer",
@@ -1988,7 +2022,14 @@ async fn reconcile_pair(
         return Ok((
             actionable_operations(&prepared.operations),
             conflicts,
-            Some("Paused because this mapping has conflicts; review them before continuing".into()),
+            Some(
+                if prepared.operations.iter().any(SyncOperation::is_collision) {
+                    "Rename the conflicting files or folders before syncing. Their names may refer to the same entry.".into()
+                } else {
+                    "Paused because this mapping has conflicts; review them before continuing"
+                        .into()
+                },
+            ),
         ));
     }
     if prepared
@@ -2050,6 +2091,11 @@ async fn reconcile_pair(
                     relative_path: result.relative_path.clone(),
                     old_message_id,
                     new_message_id,
+                    new_document_identity: result
+                        .publication_proof
+                        .as_ref()
+                        .filter(|proof| proof.message_id == new_message_id)
+                        .and_then(|proof| proof.identity()),
                     old_remote_hash: prepared
                         .remote
                         .get(&result.relative_path)
