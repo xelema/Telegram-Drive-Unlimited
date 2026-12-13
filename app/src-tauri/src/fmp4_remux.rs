@@ -92,12 +92,8 @@ pub async fn run_fmp4_remux(
             .map_err(|e| format!("Failed to create fMP4 output dir: {}", e))?;
     }
 
-    let mut cmd = tokio::process::Command::new(ffmpeg_path);
-    crate::process_util::hide_console(&mut cmd);
-    cmd.arg("-y") // Overwrite existing output
-        .arg("-i")
-        .arg(input_path)
-        .arg("-c")
+    let mut cmd = crate::transcode::ffmpeg_input(ffmpeg_path, input_path).await?;
+    cmd.arg("-c")
         .arg("copy") // Stream copy — no re-encode
         .arg("-movflags")
         .arg("frag_keyframe+empty_moov+default_base_moof")
@@ -239,6 +235,9 @@ pub async fn cmd_prepare_fmp4_stream(
         quality: "fmp4".into(),
     };
     let file_key = key.file_key();
+    let source =
+        crate::commands::video_metadata::plain_video(&state, &account, folder_id, message_id)
+            .await?;
     let url = format!("/fmp4/{file_key}/output.mp4");
     let (job, is_new) = manager.get_or_create_job(&key).await;
     if !is_new {
@@ -269,22 +268,17 @@ pub async fn cmd_prepare_fmp4_stream(
     }
 
     let setup: Result<_, String> = async {
-        let client = state.client.lock().await.clone().ok_or("Not connected to Telegram")?;
-        let actual = client.get_me().await.map_err(|e| e.to_string())?;
-        if actual.bare_id() != account.owner { return Err("ACCOUNT_CHANGED".into()); }
-        account.validate()?;
-        let peer = crate::commands::utils::resolve_peer(&client, folder_id, &state.peer_cache).await?;
-        let message = client.get_messages_by_id(&peer, &[message_id]).await.map_err(|e| e.to_string())?
-            .into_iter().flatten().next().ok_or("Message not found")?;
-        let media = message.media().ok_or("No media")?;
-        if message.text() == "TDENC2"
-            || matches!(&media, grammers_client::types::Media::Document(document) if document.name().to_ascii_lowercase().ends_with(".tdenc")) {
-            return Err("ENCRYPTED_PREVIEW_UNAVAILABLE".into());
-        }
-        let ffmpeg = manager.ffmpeg_path.lock().await.clone().ok_or("FFmpeg is not available")?;
+        let (client, media) = source.ok_or("Not connected to Telegram")?;
+        let ffmpeg = manager
+            .ffmpeg_path
+            .lock()
+            .await
+            .clone()
+            .ok_or("FFmpeg is not available")?;
         account.validate()?;
         Ok((client, media, ffmpeg))
-    }.await;
+    }
+    .await;
     let (client, media, ffmpeg) = match setup {
         Ok(values) => values,
         Err(error) => {
@@ -391,7 +385,7 @@ pub async fn cmd_get_fmp4_status(
     manager: tauri::State<'_, Arc<TranscodeManager>>,
     remux_state: tauri::State<'_, Fmp4RemuxState>,
 ) -> Result<Fmp4StatusResult, String> {
-    let account = manager.account_for_key(&file_key)?;
+    let account = manager.playback_account(&file_key).await?;
     // Check if output file already exists (ready)
     let output_path = manager
         .cache_root
@@ -433,6 +427,37 @@ struct Fmp4Query {
     token: Option<String>,
 }
 
+/// Preserve NamedFile's range responses and stop serving an open file once
+/// the issuing profile is suspended or its loopback token is revoked.
+struct CachedVideoBody {
+    inner: actix_web::body::BoxBody,
+    account: AccountGuard,
+    token: crate::commands::streaming::StreamToken,
+    credential: String,
+}
+
+impl actix_web::body::MessageBody for CachedVideoBody {
+    type Error = Box<dyn std::error::Error>;
+
+    fn size(&self) -> actix_web::body::BodySize {
+        self.inner.size()
+    }
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<web::Bytes, Self::Error>>> {
+        let body = self.get_mut();
+        let next = std::pin::Pin::new(&mut body.inner).poll_next(cx);
+        if matches!(next, std::task::Poll::Ready(Some(Ok(_))))
+            && (!body.token.accepts(&body.credential) || body.account.validate().is_err())
+        {
+            return std::task::Poll::Ready(Some(Err("Streaming account changed".into())));
+        }
+        next
+    }
+}
+
 /// GET /fmp4/{file_key}/output.mp4
 ///
 /// Serves a pre-remuxed fragmented MP4 file. Token validation matches the
@@ -447,11 +472,9 @@ async fn serve_fmp4(
 ) -> impl Responder {
     let file_key = path.into_inner();
 
-    // Validate token
-    match &query.token {
-        Some(t) if t == &token_data.token => {}
-        _ => return HttpResponse::Forbidden().body("Invalid or missing stream token"),
-    }
+    let Some(token) = query.token.as_deref().filter(|t| token_data.accepts(t)) else {
+        return HttpResponse::Forbidden().body("Invalid or missing stream token");
+    };
 
     // Sanitize file_key to prevent path traversal
     if file_key
@@ -460,10 +483,16 @@ async fn serve_fmp4(
     {
         return HttpResponse::BadRequest().body("Invalid file key");
     }
-    let account = match manager.account_for_key(&file_key) {
+    let account = match manager.playback_account(&file_key).await {
         Ok(account) => account,
+        Err(code) if code == crate::error_codes::ENCRYPTED_PREVIEW_UNAVAILABLE => {
+            return HttpResponse::Forbidden().body(code)
+        }
         Err(_) => return HttpResponse::Forbidden().body("Account changed"),
     };
+    if !token_data.accepts(token) {
+        return HttpResponse::Forbidden().body("Account changed");
+    }
 
     // Build path and validate it stays within the cache root
     let fmp4_root = manager.cache_root.join(FMP4_DIR);
@@ -503,8 +532,21 @@ async fn serve_fmp4(
             if account.validate().is_err() {
                 return HttpResponse::Forbidden().body("Account changed");
             }
-            f.set_content_type("video/mp4".parse().unwrap())
-                .into_response(&_req)
+            let mut response = f
+                .set_content_type("video/mp4".parse().unwrap())
+                .into_response(&_req);
+            response.headers_mut().insert(
+                actix_web::http::header::CACHE_CONTROL,
+                actix_web::http::header::HeaderValue::from_static("private, no-store"),
+            );
+            response
+                .map_body(|_, inner| CachedVideoBody {
+                    inner,
+                    account,
+                    token: token_data.token.clone(),
+                    credential: token.to_owned(),
+                })
+                .map_into_boxed_body()
         }
         Err(e) => {
             log::error!("Failed to open fMP4 file {:?}: {}", safe_path, e);

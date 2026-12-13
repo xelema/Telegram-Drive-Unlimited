@@ -13,9 +13,12 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+static COMMIT_FENCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Default)]
 struct WorkspaceLifecycle {
     signing_out: AtomicBool,
+    changed: tokio::sync::Notify,
     generation: AtomicU64,
 }
 
@@ -23,11 +26,13 @@ impl WorkspaceLifecycle {
     fn suspend(&self) {
         self.signing_out.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
     }
 }
 
 static LIFECYCLE: WorkspaceLifecycle = WorkspaceLifecycle {
     signing_out: AtomicBool::new(false),
+    changed: tokio::sync::Notify::const_new(),
     generation: AtomicU64::new(0),
 };
 
@@ -51,6 +56,9 @@ static LIVE_SESSIONS: LazyLock<Mutex<HashMap<PathBuf, RegisteredSession>>> =
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub(crate) fn with_fixture_session_file_replacement<T>(replace: impl FnOnce() -> T) -> T {
+    let _commit = COMMIT_FENCE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let _sessions = LIVE_SESSIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -65,7 +73,10 @@ pub(crate) fn open_session(root: &Path) -> sqlite::Result<Arc<SqliteSession>> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let generation = LIFECYCLE.generation.load(Ordering::SeqCst);
-    let path = root.join("telegram.session");
+    let path = crate::profiles::active_session_path(root).map_err(|message| sqlite::Error {
+        code: None,
+        message: Some(message),
+    })?;
     let before = session_file_identity(&path).ok();
     if let Some(session) = sessions.get(root).and_then(|registered| {
         (registered.generation == generation && registered.identity == before && before.is_some())
@@ -126,7 +137,7 @@ pub(crate) fn register_session(root: &Path, session: &Arc<SqliteSession>) -> Res
     let mut sessions = LIVE_SESSIONS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let path = root.join("telegram.session");
+    let path = crate::profiles::active_session_path(root)?;
     let registered = sessions
         .get_mut(root)
         .ok_or("ACCOUNT_UNAVAILABLE: The saved account is temporarily unavailable")?;
@@ -201,7 +212,9 @@ impl AuthenticationSession {
                 && lifecycle.generation.load(Ordering::SeqCst) == self.generation
                 && Weak::ptr_eq(&registered.session, &Arc::downgrade(&self.session))
                 && registered.identity.is_some()
-                && session_file_identity(&self.root.join("telegram.session")).ok()
+                && crate::profiles::active_session_path(&self.root)
+                    .ok()
+                    .and_then(|path| session_file_identity(&path).ok())
                     == registered.identity
         });
         if valid {
@@ -225,13 +238,41 @@ impl AuthenticationSession {
         }
         // The peer comes from a verified authorization/get_me response, not a
         // browser-supplied owner ID. Persist it before making workspace reads available.
+        let draft = crate::profiles::draft(&self.root).is_some();
+        if !draft {
+            if let PeerInfo::User { id, .. } = peer {
+                crate::profiles::check_owner(&self.root, *id)?;
+            }
+        }
         self.session.cache_peer(peer);
         if let Some(updates) = updates {
             self.session
                 .set_update_state(grammers_session::types::UpdateState::All(updates));
         }
         self.validate_in(sessions, lifecycle)?;
-        lifecycle.signing_out.store(false, Ordering::SeqCst);
+        if !draft {
+            lifecycle.signing_out.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        let sessions = LIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.validate_in(&sessions, &LIFECYCLE).is_ok()
+    }
+
+    // Only the session that sent an authentication request can change DC.
+    pub(crate) fn set_home_dc(&self, dc: i32) -> Result<(), String> {
+        let _commit = COMMIT_FENCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let sessions = LIVE_SESSIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.validate_in(&sessions, &LIFECYCLE)?;
+        self.session.set_home_dc_id(dc);
         Ok(())
     }
 
@@ -240,6 +281,9 @@ impl AuthenticationSession {
         peer: &PeerInfo,
         updates: Option<grammers_session::types::UpdatesState>,
     ) -> Result<(), String> {
+        let _commit = COMMIT_FENCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let sessions = LIVE_SESSIONS
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -272,7 +316,29 @@ pub(crate) async fn with_operation_account<T>(
     result
 }
 
+#[cfg(feature = "native-e2e")]
+pub(crate) fn test_suspend_during_commit(root: &Path) -> Result<(), String> {
+    match COMMIT_FENCE.try_lock() {
+        Err(std::sync::TryLockError::WouldBlock) => {}
+        _ => return Err("Organization commit fence was not held".into()),
+    }
+    std::fs::write(
+        root.join(".organization-switch-requested"),
+        b"waiting at commit fence",
+    )
+    .map_err(|error| error.to_string())?;
+    suspend();
+    Ok(())
+}
+
+pub(crate) fn database_epoch() -> u64 {
+    LIFECYCLE.generation.load(Ordering::SeqCst)
+}
+
 pub fn suspend() {
+    let _commit = COMMIT_FENCE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _sessions = LIVE_SESSIONS
         .lock()
@@ -284,6 +350,9 @@ pub fn suspend() {
 }
 
 pub fn resume() {
+    let _commit = COMMIT_FENCE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let _sessions = LIVE_SESSIONS
         .lock()
@@ -297,7 +366,7 @@ pub fn current_owner(root: &Path) -> Result<i64, String> {
     if LIFECYCLE.signing_out.load(Ordering::SeqCst) {
         return Err("ACCOUNT_CHANGED: Sign in again to open this workspace".into());
     }
-    let path = root.join("telegram.session");
+    let path = crate::profiles::active_session_path(root)?;
     if !path.is_file() {
         return Err("ACCOUNT_REQUIRED: Sign in to open your workspace".into());
     }
@@ -350,7 +419,9 @@ pub fn current_owner(root: &Path) -> Result<i64, String> {
         {
             return Err("ACCOUNT_CHANGED: Sign in again to open your workspace".into());
         }
-        owner.ok_or_else(|| "ACCOUNT_REQUIRED: Sign in to open your workspace".into())
+        let owner = owner.ok_or("ACCOUNT_REQUIRED: Sign in to open your workspace")?;
+        crate::profiles::check_owner(root, owner)?;
+        Ok(owner)
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -380,7 +451,7 @@ pub(crate) fn test_account_validation_counts() -> (u64, u64) {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn read_session_identity(path: &Path) -> Result<Option<i64>, String> {
+pub(crate) fn read_session_identity(path: &Path) -> Result<Option<i64>, String> {
     #[cfg(feature = "native-e2e")]
     FALLBACK_READS.fetch_add(1, Ordering::SeqCst);
     const UNAVAILABLE: &str = "ACCOUNT_UNAVAILABLE: The saved account is temporarily unavailable";
@@ -451,6 +522,30 @@ impl AccountGuard {
             generation,
         })
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Serialize the final synchronous transaction with account replacement.
+    /// Callers perform file IO and passphrase derivation before taking this fence.
+    pub(crate) fn commit<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _commit = COMMIT_FENCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.validate()?;
+        action()
+    }
+
+    pub(crate) async fn replaced(&self) {
+        let changed = LIFECYCLE.changed.notified();
+        if self.generation == LIFECYCLE.generation.load(Ordering::SeqCst) {
+            changed.await;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         #[cfg(feature = "native-e2e")]
         ACCOUNT_VALIDATIONS.fetch_add(1, Ordering::SeqCst);
@@ -467,6 +562,13 @@ impl AccountGuard {
     /// Verify the actual connected client once at the start of a remote read.
     pub async fn validate_client(&self, client: &grammers_client::Client) -> Result<(), String> {
         self.validate()?;
+        #[cfg(feature = "native-e2e")]
+        if let Some(user) = crate::native_e2e::upload_dedup::me()
+            .or_else(crate::native_e2e::encrypted_moves::me)
+            .or_else(crate::native_e2e::multipart::me)
+        {
+            return self.validate_client_owner(user.bare_id());
+        }
         let user = client.get_me().await.map_err(|e| e.to_string())?;
         self.validate_client_owner(user.bare_id())
     }

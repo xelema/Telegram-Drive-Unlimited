@@ -1,5 +1,8 @@
 import { signInErrorKey } from './auth/signInError';
-import { useState, useEffect, useRef } from "react";
+import { AccountScope, usesLegacyStore } from '../../context/AccountScope';
+import { useConfirm } from '../../context/ConfirmContext';
+import { toast } from 'sonner';
+import { lazy, Suspense, useContext, useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { motion } from "framer-motion";
 import { useMotionPolicy } from "../../context/MotionContext";
@@ -18,6 +21,25 @@ import {
 
 import { Trans, useTranslation } from "react-i18next";
 import i18n from '../../i18n';
+
+type QrResult =
+    | { status: 'pending'; url?: string; attempt?: number }
+    | { status: 'authorized' | 'expired' }
+    | { status: 'password_required'; hint?: string | null };
+
+type QrReply = QrResult | string | { success: boolean; next_step?: string };
+
+function qrResult(reply: QrReply): QrResult {
+    if (typeof reply === 'string') {
+        return reply === '__authorized__' ? { status: 'authorized' } : { status: 'pending', url: reply };
+    }
+    if ('status' in reply) return reply;
+    if (reply.next_step === 'password') return { status: 'password_required' };
+    return reply.success ? { status: 'authorized' } : { status: 'pending' };
+}
+
+const AccountTrigger = lazy(() => import('../desktop/dashboard/AccountTrigger').then(m => ({default: m.AccountTrigger})));
+const OfflineFileRecovery = lazy(() => import('./OfflineFileRecovery'));
 
 function AuthThemeToggle() {
     useTranslation();
@@ -40,6 +62,17 @@ function AuthThemeToggle() {
 export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     const { t } = useTranslation();
     const { reducedMotion, transition } = useMotionPolicy();
+    const profiles = useContext(AccountScope);
+    const { confirm } = useConfirm();
+    const signOut = async () => {
+        if (!await confirm({ title: t('common.sign_out'), message: t('accounts.sign_out'), confirmText: t('common.sign_out'), variant: 'danger' })) return;
+        try {
+            const outcome = await invoke<{ remote_session_revoked: boolean }>('cmd_logout');
+            if (!outcome.remote_session_revoked) toast.warning(t('common.signout_remote_unconfirmed'));
+        } catch {
+            toast.error(t('common.operation_failed'));
+        }
+    };
     const isBrowser = typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
 
     if (isBrowser) {
@@ -73,6 +106,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     const [error, setError] = useState<string | null>(null);
     const [floodWait, setFloodWait] = useState<number | null>(null);
     const [showHelp, setShowHelp] = useState(false);
+    const [showRecovery, setShowRecovery] = useState(false);
     const [showDonate, setShowDonate] = useState(false);
     const isMobile = typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent.toLowerCase());
     const [loginMethod, setLoginMethod] = useState<'phone' | 'qr'>(() => isMobile ? 'phone' : 'qr');
@@ -86,7 +120,28 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     }, [isMobile, loginMethod]);
     const [qrUrl, setQrUrl] = useState<string | null>(null);
     const [qrPolling, setQrPolling] = useState(false);
-    const qrPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const [passwordHint, setPasswordHint] = useState<string | null>(null);
+    const qrRun = useRef<{ timer?: number } | null>(null);
+
+    useEffect(() => () => {
+        window.clearTimeout(qrRun.current?.timer);
+        qrRun.current = null;
+    }, []);
+
+    const stopQr = () => {
+        window.clearTimeout(qrRun.current?.timer);
+        qrRun.current = null;
+        setQrPolling(false);
+        setQrUrl(null);
+    };
+
+    const leaveQr = () => {
+        if (loginMethod !== 'qr') return;
+        stopQr();
+        setPasswordHint(null);
+        setLoading(false);
+        void invoke('cmd_auth_cancel_code').catch(() => {});
+    };
 
 
     useEffect(() => {
@@ -109,6 +164,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     }, [resendWait]);
 
     useEffect(() => {
+        if (!usesLegacyStore(profiles)) return;
         const initStore = async () => {
             try {
                 const store = await load('config.json');
@@ -158,6 +214,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
 
     const saveCredentials = async () => {
         await invoke('cmd_store_api_hash', { apiHash });
+        if (!usesLegacyStore(profiles)) return;
         const store = await load('config.json');
         await store.set('api_id', apiId);
         await store.delete('api_hash');
@@ -191,29 +248,56 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     };
 
     const handleQrLogin = async () => {
+        stopQr();
+        setPasswordHint(null);
         setError(null);
-        setLoading(true);
-        try {
-            const idInt = parseInt(apiId, 10);
-            if (Number.isNaN(idInt)) { setError(t('auth_copy.id_number')); return; }
+        const id = parseInt(apiId, 10);
+        if (Number.isNaN(id)) { setError(t('auth_copy.id_number')); return; }
+        const run: { timer?: number } = {};
+        qrRun.current = run;
 
-            const url = await invoke<string>("cmd_auth_qr_login", {
-                apiId: idInt,
-                apiHash: apiHash
-            });
-
-            if (url === "__authorized__") {
-                onLogin();
-                return;
+        // Schedule the next poll only after this request returns. A newer
+        // attempt, method change or unmount invalidates outstanding replies.
+        const request = async (poll: boolean, attempt?: number): Promise<void> => {
+            if (qrRun.current !== run) return;
+            if (!poll) setLoading(true);
+            try {
+                const command = poll ? 'cmd_auth_qr_poll' : 'cmd_auth_qr_login';
+                const reply = await invoke<QrReply>(command, { apiId: id, apiHash, attempt });
+                if (qrRun.current !== run) return;
+                setLoading(false);
+                const result = qrResult(reply);
+                switch (result.status) {
+                    case 'pending':
+                        if (result.url) setQrUrl(result.url);
+                        setQrPolling(true);
+                        run.timer = window.setTimeout(() => void request(true, result.attempt ?? attempt), 3000);
+                        break;
+                    case 'expired':
+                        setQrUrl(null);
+                        setQrPolling(false);
+                        if (poll) await request(false);
+                        else setError(t('action_errors.expired'));
+                        break;
+                    case 'authorized':
+                        stopQr();
+                        onLogin();
+                        break;
+                    case 'password_required':
+                        stopQr();
+                        setPassword("");
+                        setPasswordHint(result.hint ?? null);
+                        setStep("password");
+                        break;
+                }
+            } catch (err: unknown) {
+                if (qrRun.current !== run) return;
+                stopQr();
+                setLoading(false);
+                handleAuthError(err);
             }
-
-            setQrUrl(url);
-            setQrPolling(true);
-        } catch (err: unknown) {
-            handleAuthError(err);
-        } finally {
-            setLoading(false);
-        }
+        };
+        await request(false);
     };
 
     const applyCodeRequestResult = (codeRequest: CodeRequestResult) => {
@@ -227,39 +311,6 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
         setResendWait(Math.max(0, codeRequest.resendAfterSeconds ?? 0));
         setStep("code");
     };
-
-    useEffect(() => {
-        if (!qrPolling) {
-            if (qrPollRef.current) {
-                clearInterval(qrPollRef.current);
-                qrPollRef.current = null;
-            }
-            return;
-        }
-
-        qrPollRef.current = setInterval(async () => {
-            try {
-                const pollResult = await invoke<{ success: boolean; next_step?: string }>("cmd_auth_qr_poll");
-                if (pollResult.success) {
-                    setQrPolling(false);
-                    if (pollResult.next_step === "password") {
-                        setStep("password");
-                    } else {
-                        onLogin();
-                    }
-                }
-            } catch {
-                // Telegram may briefly reject a poll while rotating the QR token.
-            }
-        }, 3000);
-
-        return () => {
-            if (qrPollRef.current) {
-                clearInterval(qrPollRef.current);
-                qrPollRef.current = null;
-            }
-        };
-    }, [qrPolling, apiId, apiHash]);
 
     const handleAuthError = (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
@@ -277,6 +328,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
         if (key === 'action_errors.expired' && /No (?:active phone login|password session found)/i.test(message)) {
             setCode('');
             setPassword('');
+            setPasswordHint(null);
             setCodeDelivery(null);
             setResendWait(0);
             setQrPolling(false);
@@ -332,6 +384,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
         e.preventDefault();
         setLoading(true);
         setError(null);
+        setPassword("");
         try {
             const passwordResult = await invoke<{ success: boolean; next_step?: string }>("cmd_auth_check_password", { password });
             if (passwordResult.success) {
@@ -361,6 +414,9 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     };
 
     const handleChangePhone = async () => {
+        stopQr();
+        setPasswordHint(null);
+        setLoginMethod("phone");
         try {
             await invoke("cmd_auth_cancel_code");
         } catch {
@@ -420,6 +476,11 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
     return (
         <div className="auth-gradient relative flex h-full w-full items-center justify-center overflow-y-auto p-4 pt-[calc(1rem+env(safe-area-inset-top,24px))] text-app-text sm:p-6">
             <AuthThemeToggle />
+            {!!profiles?.profiles.length && (
+              <div className="absolute start-4 top-4 z-10 max-w-[65%]">
+                <Suspense fallback={null}><AccountTrigger onLogout={signOut} /></Suspense>
+              </div>
+            )}
 
             <motion.div
                 data-ui-motion
@@ -486,11 +547,11 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                                     qrUrl={qrUrl}
                                     qrPolling={qrPolling}
                                     onPhoneChange={setPhone}
-                                    onSelectPhone={() => { setLoginMethod("phone"); setQrUrl(null); setQrPolling(false); setError(null); }}
+                                    onSelectPhone={() => { leaveQr(); setLoginMethod("phone"); setError(null); }}
                                     onSelectQr={() => { setLoginMethod("qr"); setError(null); void handleQrLogin(); }}
                                     onPhoneSubmit={handlePhoneSubmit}
                                     onQrLogin={() => { void handleQrLogin(); }}
-                                    onBack={() => { setStep("setup"); if (loginMethod === "qr") setQrPolling(false); }}
+                                    onBack={() => { leaveQr(); setStep("setup"); }}
                                 />
                             )}
                             {step === "code" && (
@@ -512,6 +573,7 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                             {step === "password" && (
                                 <AuthPasswordStep
                                     password={password}
+                                    hint={passwordHint}
                                     loading={loading}
                                     onPasswordChange={setPassword}
                                     onSubmit={handlePasswordSubmit}
@@ -541,6 +603,8 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
                 )}
 
                 <div className="mt-6 border-t border-app-border-subtle pt-3 text-center">
+                    <button type="button" className="quiet-control auth-secondary-action mx-auto px-2" onClick={() => setShowRecovery(true)}>{t('common.offline_files')}</button>
+                    {showRecovery && <Suspense fallback={null}><OfflineFileRecovery onClose={() => setShowRecovery(false)} /></Suspense>}
                     <button
                         onClick={() => setShowDonate(true)}
                         className="quiet-control auth-secondary-action mx-auto px-2"
@@ -616,7 +680,10 @@ export function AuthWizard({ onLogin }: { onLogin: () => void }) {
 
                                 <div className="rounded-control border border-app-border bg-app-surface-sunken/35 p-3">
                                     <p className="text-metadata leading-relaxed text-app-text-secondary">
-                                        <strong>{t('auth_copy.privacy')}</strong> {i18n.t("auth.privacy_note")}
+                                        <button type="button" className="font-semibold text-app-accent underline" aria-label={t('settings.tab_privacy')}
+                                            onClick={() => void open('https://github.com/caamer20/Telegram-Drive/blob/main/PRIVACY.md').catch(() => toast.error(t('common.operation_failed')))}>
+                                            {t('auth_copy.privacy')}
+                                        </button>{' '}{t('auth.privacy_note')}
                                     </p>
                                 </div>
 

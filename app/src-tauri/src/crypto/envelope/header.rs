@@ -114,7 +114,9 @@ impl CoreHeader {
             ));
         }
 
-        let chunk_size = policy::validate_chunk_size(u32_at(data, 30))?;
+        let chunk_size = u32_at(data, 30);
+        let total_plaintext_length = u64_at(data, 42);
+        super::length::calculate_chunk_count(total_plaintext_length, chunk_size)?;
         let key_slot_table_length = u32_at(data, 34);
         if key_slot_table_length == 0
             || !(key_slot_table_length as usize).is_multiple_of(policy::KEY_SLOT_SIZE)
@@ -160,7 +162,7 @@ impl CoreHeader {
             chunk_size,
             key_slot_table_length,
             encrypted_metadata_length,
-            total_plaintext_length: u64_at(data, 42),
+            total_plaintext_length,
             nonce_prefix,
             header_authenticator,
         })
@@ -182,7 +184,7 @@ impl CoreHeader {
         bytes
     }
 
-    pub fn chunk_count(&self) -> u32 {
+    pub fn chunk_count(&self) -> CryptoResult<u32> {
         crate::crypto::envelope::length::calculate_chunk_count(
             self.total_plaintext_length,
             self.chunk_size,
@@ -322,7 +324,6 @@ impl EnvelopeHeader {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn build(
         file_uuid: [u8; 16],
         chunk_size: u32,
@@ -425,7 +426,10 @@ impl EnvelopeHeader {
     }
 
     /// Verify the keyed header authenticator and decrypt authenticated metadata.
-    pub fn verify_and_decrypt_metadata(&self, dek: &SecretKey) -> CryptoResult<Vec<u8>> {
+    pub fn verify_and_decrypt_metadata(
+        &self,
+        dek: &SecretKey,
+    ) -> CryptoResult<zeroize::Zeroizing<Vec<u8>>> {
         let prefix = &self.raw_header[..policy::CORE_PREFIX_SIZE];
         let authenticated_tail = &self.raw_header[policy::CORE_HEADER_SIZE..];
         let header_key = kdf::derive_domain_key_32(dek.expose(), kdf::domains::HEADER_AUTH)?;
@@ -438,7 +442,7 @@ impl EnvelopeHeader {
             .map_err(|_| CryptoError::auth_failed())?;
 
         if self.encrypted_metadata.is_empty() {
-            return Ok(Vec::new());
+            return Ok(zeroize::Zeroizing::new(Vec::new()));
         }
         let slot_end = policy::CORE_HEADER_SIZE + self.core.key_slot_table_length as usize;
         let slot_bytes = &self.raw_header[policy::CORE_HEADER_SIZE..slot_end];
@@ -461,6 +465,7 @@ impl EnvelopeHeader {
                     aad: &aad,
                 },
             )
+            .map(zeroize::Zeroizing::new)
             .map_err(|_| CryptoError::auth_failed())
     }
 

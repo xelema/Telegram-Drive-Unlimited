@@ -1,4 +1,4 @@
-use grammers_client::types::{PasswordToken, Peer};
+use grammers_client::types::Peer;
 use grammers_client::Client;
 use grammers_session::storages::SqliteSession;
 use std::collections::{HashMap, HashSet};
@@ -26,17 +26,23 @@ pub struct PhoneLoginState {
 #[derive(Clone)]
 pub struct TelegramState {
     pub client: Arc<Mutex<Option<Client>>>,
+    pub flood_wait_until_ms: Arc<std::sync::atomic::AtomicI64>,
+    pub flood_notify: Arc<tokio::sync::Notify>,
+    pub(crate) flood_owners: Arc<flood::Owners>,
     /// Retained authenticated readiness for folder-sync startup and reconnects.
     pub sync_readiness: crate::sync_engine::readiness::SyncReadiness,
     pub session: Arc<Mutex<Option<Arc<SqliteSession>>>>,
     pub phone_login: Arc<Mutex<Option<PhoneLoginState>>>,
-    pub password_token: Arc<Mutex<Option<PasswordToken>>>,
+    pub(crate) password_token: Arc<Mutex<Option<auth::PasswordChallenge>>>,
+    pub(crate) qr_pending: Arc<Mutex<Option<auth::QrPending>>>,
     pub api_id: Arc<Mutex<Option<i32>>>,
     pub auth_attempt_counter: Arc<std::sync::atomic::AtomicU64>,
     /// Send to this channel to request runner shutdown.
     /// Uses std::sync::Mutex (not tokio) so it can be locked from synchronous
     /// contexts like the RunEvent::Exit handler.
     pub runner_shutdown: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    /// Awaited before replacing the session or swapping account stores.
+    pub runner_done: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     /// Counter for debugging runner lifecycle
     pub runner_count: Arc<std::sync::atomic::AtomicU32>,
     #[cfg(desktop)]
@@ -56,10 +62,13 @@ pub struct TelegramState {
 pub mod api_settings;
 pub mod archive;
 pub mod auth;
+#[cfg(desktop)]
+pub(crate) mod content_upload;
 pub mod crash_reporting;
 pub mod download_destination;
 pub mod file_activity;
 pub mod file_inventory;
+pub(crate) mod flood;
 pub mod folder_groups;
 pub mod fs;
 pub mod network;
@@ -76,6 +85,8 @@ pub mod streaming;
     path = "supporter_desktop.rs"
 )]
 pub mod supporter;
+#[cfg(not(target_os = "ios"))]
+pub(crate) mod supporter_core;
 pub mod sync;
 pub mod utils;
 pub mod video_metadata;

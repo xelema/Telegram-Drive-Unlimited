@@ -1,12 +1,14 @@
 import type { UploadProtectionIntent } from './encryption';
-import type { VideoUploadMode } from './settings';
+import type { UploadDedupMode, VideoUploadMode } from './settings';
 
 export type DownloadCollisionPolicy = 'keep_both' | 'skip' | 'replace';
 export type DownloadOutcome = 'saved' | 'skipped';
 
 export interface QueueItem {
     ownerId?: string;
+  origin?: string;
   id: string;
+  messageId?: number;
   /** Original queue creation time in milliseconds; absent on legacy entries. */
   createdAt?: number;
   queuePosition?: number;
@@ -16,6 +18,7 @@ export interface QueueItem {
   status: 'pending' | 'paused' | 'waiting_for_network' | 'downloading' | 'uploading' | 'success' | 'error' | 'cancelled' | 'waiting_for_unlock' | 'encrypting' | 'decrypting' | 'verifying';
   error?: string;
   errorCategory?: import('../services/transferActivity').TransferErrorCategory | null;
+  retryAt?: number;
   progress?: number;
   uploadedBytes?: number;
   totalBytes?: number;
@@ -24,15 +27,16 @@ export interface QueueItem {
   /** Android-private staged copy that survives activity/process recreation. */
   androidStaged?: boolean;
   protection?: UploadProtectionIntent;
+  dedupMode?: UploadDedupMode;
   /** Snapshot of the video preference used when this upload was queued. */
   videoUploadMode?: VideoUploadMode;
   /** Snapshot of whether plaintext video media should use a literal filename caption. */
   videoFilenameCaption?: boolean;
 }
 
-export type DroppedPathRejectionReason = 'directory' | 'missing' | 'unreadable' | 'unsupported';
+type DroppedPathRejectionReason = 'directory' | 'missing' | 'unreadable' | 'unsupported';
 
-export interface DroppedPathRejection {
+interface DroppedPathRejection {
   path: string;
   reason: DroppedPathRejectionReason;
 }
@@ -59,6 +63,7 @@ export interface DownloadItem {
   status: 'pending' | 'paused' | 'waiting_for_network' | 'cooldown' | 'downloading' | 'success' | 'error' | 'cancelled' | 'waiting_for_unlock' | 'decrypting' | 'verifying';
   error?: string;
   errorCategory?: import('../services/transferActivity').TransferErrorCategory | null;
+  retryAt?: number;
   progress?: number;
   downloadedBytes?: number;
   totalBytes?: number;

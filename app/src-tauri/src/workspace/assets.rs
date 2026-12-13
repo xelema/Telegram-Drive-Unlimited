@@ -431,11 +431,38 @@ pub async fn remote_media(
     file: &WorkspaceFile,
 ) -> Result<(Client, Media), String> {
     account.validate()?;
+    if file.file.reserved_multipart() {
+        return Err(crate::multipart::presentation::UNAVAILABLE.into());
+    }
     if file.file.encryption_state != "plain" {
         return Err(
             "ENCRYPTED_PREVIEW_UNAVAILABLE: Open protected files through the unlocked vault".into(),
         );
     }
+    let (client, message, media) = fetch_owned_media(app, account, file).await?;
+    crate::crypto::policy::ensure_plaintext_media(
+        account,
+        &client,
+        file.file.folder_id,
+        message.id(),
+        &media,
+        message.text(),
+        crate::crypto::policy::PlaintextUse::WorkspacePreview,
+    )
+    .await?;
+    if media_size(&media) != file.file.size {
+        return Err("FILE_CHANGED: Refresh the folder before saving this file".into());
+    }
+    account.validate()?;
+    Ok((client, media))
+}
+
+async fn fetch_owned_media(
+    app: &tauri::AppHandle,
+    account: &AccountGuard,
+    file: &WorkspaceFile,
+) -> Result<(Client, grammers_client::types::Message, Media), String> {
+    account.validate()?;
     let state = app.state::<TelegramState>();
     let client = state
         .client
@@ -457,14 +484,35 @@ pub async fn remote_media(
     let media = message
         .media()
         .ok_or("FILE_NOT_FOUND: This message has no file")?;
-    if message.text() == "TDENC2"
-        || matches!(&media,Media::Document(d) if d.name().to_ascii_lowercase().ends_with(".tdenc"))
-    {
-        return Err(
-            "ENCRYPTED_PREVIEW_UNAVAILABLE: Open protected files through the unlocked vault".into(),
-        );
+    account.validate()?;
+    Ok((client, message, media))
+}
+
+pub(crate) struct ExportMedia {
+    pub client: Client,
+    pub media: Media,
+    pub media_id: i64,
+    pub size: u64,
+    pub envelope: Option<crate::crypto::registry::EncryptedFileRecord>,
+}
+
+/// Keep the ciphertext path distinct from plaintext preview and external-opening paths.
+pub(crate) async fn export_media(
+    app: &tauri::AppHandle,
+    account: &AccountGuard,
+    file: &WorkspaceFile,
+) -> Result<ExportMedia, String> {
+    if file.file.reserved_multipart() {
+        return Err(crate::multipart::presentation::UNAVAILABLE.into());
     }
-    if crate::commands::fs::resolve_remote_envelope(
+    let (client, message, media) = fetch_owned_media(app, account, file).await?;
+    let media_id = match &media {
+        Media::Document(document) => document.id(),
+        Media::Photo(photo) => photo.id(),
+        _ => return Err("UNSUPPORTED_EXPORT_MEDIA".into()),
+    };
+    let size = media_size(&media);
+    let envelope = crate::commands::fs::resolve_remote_envelope(
         account,
         &client,
         file.file.folder_id,
@@ -472,16 +520,20 @@ pub async fn remote_media(
         &media,
         message.text(),
     )
-    .await?
-    .is_some()
+    .await?;
+    if envelope.is_some() != (file.file.encryption_state != "plain")
+        || (envelope.is_none() && size != file.file.size)
     {
-        return Err("ENCRYPTED_PREVIEW_UNAVAILABLE".into());
-    }
-    if media_size(&media) != file.file.size {
-        return Err("FILE_CHANGED: Refresh the folder before saving this file".into());
+        return Err("FILE_CHANGED".into());
     }
     account.validate()?;
-    Ok((client, media))
+    Ok(ExportMedia {
+        client,
+        media,
+        media_id,
+        size,
+        envelope,
+    })
 }
 
 pub struct DownloadSource<'a> {
@@ -497,6 +549,40 @@ struct ConfiguredDownloadSource<'a> {
     config: Arc<NetworkConfig>,
 }
 /// Private temporary file, bounded streaming and exact-length publication.
+impl<'a> From<DownloadSource<'a>> for ConfiguredDownloadSource<'a> {
+    fn from(source: DownloadSource<'a>) -> Self {
+        Self {
+            account: source.account,
+            client: source.client,
+            bandwidth: source.app.state::<Arc<BandwidthManager>>().inner().clone(),
+            config: source.app.state::<Arc<NetworkConfig>>().inner().clone(),
+        }
+    }
+}
+
+/// Record the wire bytes independently, before reading the completed staging file for verification.
+pub(crate) async fn download_export(
+    source: DownloadSource<'_>,
+    media: &Media,
+    expected: u64,
+    target: &Path,
+    output: std::fs::File,
+    cancelled: impl Fn() -> bool,
+) -> Result<String, String> {
+    let mut digest = Sha256::new();
+    download_inner(
+        source.into(),
+        media,
+        expected,
+        DownloadTarget::Stage(target, output),
+        cancelled,
+        |_, chunk| digest.update(chunk),
+        None,
+    )
+    .await?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 /// Used by both disposable previews and durable offline-pack downloads.
 pub async fn download<D: Downloadable>(
     source: DownloadSource<'_>,
@@ -507,29 +593,109 @@ pub async fn download<D: Downloadable>(
     mut progress: impl FnMut(u64),
 ) -> Result<(), String> {
     download_inner(
-        ConfiguredDownloadSource {
-            account: source.account,
-            client: source.client,
-            bandwidth: source.app.state::<Arc<BandwidthManager>>().inner().clone(),
-            config: source.app.state::<Arc<NetworkConfig>>().inner().clone(),
-        },
+        source.into(),
         media,
         expected,
-        target,
+        DownloadTarget::Publish(target),
         cancelled,
-        &mut progress,
+        |bytes, _| progress(bytes),
         None,
     )
     .await
+}
+
+/// Offline packs can retain chunks from a Telegram document or photo with a stable media ID.
+pub async fn download_pack(
+    source: DownloadSource<'_>,
+    file: &WorkspaceFile,
+    media: &Media,
+    target: &Path,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(u64),
+) -> Result<(), String> {
+    let media_key = match media {
+        Media::Document(doc) => format!("document:{}", doc.id()),
+        Media::Photo(photo) => format!("photo:{}", photo.id()),
+        _ => return download(source, media, file.file.size, target, cancelled, progress).await,
+    };
+    let _permit = READERS
+        .get_or_init(|| Semaphore::new(3))
+        .acquire()
+        .await
+        .map_err(|_| "Download service stopped")?;
+    let config = source.app.state::<Arc<NetworkConfig>>().inner().clone();
+    let bandwidth = source.app.state::<Arc<BandwidthManager>>().inner().clone();
+    let chunk = (config.chunk_size_bytes().clamp(4096, 512 * 1024) / 4096 * 4096) as u32;
+    let current = || {
+        if cancelled() {
+            return Err("CANCELLED".into());
+        }
+        source.account.validate()
+    };
+    let version = super::pack_resume::Source {
+        owner: source.account.owner,
+        folder: file.file.folder_id,
+        message: file.file.id,
+        media: media_key,
+        bytes: file.file.size,
+        chunk,
+    };
+    let mut output = super::pack_resume::Download::begin(target, version, &current).await?;
+    let parent = target.parent().ok_or("Invalid pack destination")?;
+    super::device_cache::ensure_free_space(parent, file.file.size - output.offset)
+        .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?;
+    let mut reservation = BandwidthReservation::download(bandwidth, file.file.size)?;
+    let skip =
+        i32::try_from(output.offset / u64::from(chunk)).map_err(|_| "Invalid download offset")?;
+    let mut stream = source
+        .client
+        .iter_download(media)
+        .chunk_size(chunk as i32)
+        .skip_chunks(skip);
+    progress(output.offset);
+    while output.offset < file.file.size {
+        current()?;
+        let bytes = stream
+            .next()
+            .await
+            .map_err(|_| "NETWORK_UNAVAILABLE: Download interrupted")?
+            .ok_or("FILE_CHANGED: Incomplete download")?;
+        if bytes.is_empty() {
+            return Err("FILE_CHANGED: Empty download chunk".into());
+        }
+        super::device_cache::ensure_free_space(parent, bytes.len() as u64)
+            .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?;
+        config
+            .pacer
+            .wait(
+                &config,
+                crate::traffic::Direction::Download,
+                bytes.len(),
+                &current,
+            )
+            .await?;
+        current()?;
+        output.append(&bytes).await?;
+        progress(output.offset);
+    }
+    current()?;
+    output.finish(target, source.account).await?;
+    reservation.commit();
+    Ok(())
+}
+
+enum DownloadTarget<'a> {
+    Publish(&'a Path),
+    Stage(&'a Path, std::fs::File),
 }
 
 async fn download_inner<D: Downloadable>(
     source: ConfiguredDownloadSource<'_>,
     media: &D,
     expected: u64,
-    target: &Path,
+    destination: DownloadTarget<'_>,
     cancelled: impl Fn() -> bool,
-    mut progress: impl FnMut(u64),
+    mut progress: impl FnMut(u64, &[u8]),
     request: Option<&Request>,
 ) -> Result<(), String> {
     let ConfiguredDownloadSource {
@@ -547,32 +713,44 @@ async fn download_inner<D: Downloadable>(
         return Err("CANCELLED".into());
     }
     account.validate()?;
+    let (target, staged) = match destination {
+        DownloadTarget::Publish(target) => (target, None),
+        DownloadTarget::Stage(target, file) => (target, Some(file)),
+    };
     let parent = target.parent().ok_or("Invalid media destination")?;
     tokio::fs::create_dir_all(parent)
         .await
         .map_err(|e| e.to_string())?;
-    let temporary = target.with_extension(format!("{}.part", uuid::Uuid::new_v4()));
-    let _temporary = ActivePath::new(
-        temporary.clone(),
-        request
-            .map(|request| request.token.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-        true,
-    );
+    let temporary = staged
+        .is_none()
+        .then(|| target.with_extension(format!("{}.part", uuid::Uuid::new_v4())));
+    let _temporary = temporary.as_ref().map(|path| {
+        ActivePath::new(
+            path.clone(),
+            request
+                .map(|request| request.token.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            true,
+        )
+    });
     crate::workspace::device_cache::ensure_free_space(parent, expected)
         .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?;
     let mut reservation = BandwidthReservation::download(bandwidth, expected)?;
     let result = async {
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            options.mode(0o600);
-        }
-        let mut output = options
-            .open(&temporary)
-            .await
-            .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?;
+        let mut output = match (staged, &temporary) {
+            (Some(file), None) => tokio::fs::File::from_std(file),
+            (None, Some(path)) => {
+                let mut options = tokio::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                options.mode(0o600);
+                options
+                    .open(path)
+                    .await
+                    .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?
+            }
+            _ => return Err("Invalid download state".into()),
+        };
         let chunk_size = (config.chunk_size_bytes().clamp(4096, 512 * 1024) / 4096 * 4096) as i32;
         let mut stream = client.iter_download(media).chunk_size(chunk_size);
         let mut count = 0u64;
@@ -609,7 +787,7 @@ async fn download_inner<D: Downloadable>(
                 .write_all(&chunk)
                 .await
                 .map_err(|e| format!("STORAGE_UNAVAILABLE: {e}"))?;
-            progress(count);
+            progress(count, &chunk);
         }
         verify_length(count, expected, true)?;
         output
@@ -621,15 +799,17 @@ async fn download_inner<D: Downloadable>(
             return Err("CANCELLED: Download paused".into());
         }
         account.validate()?;
-        tokio::fs::rename(&temporary, target)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some(path) = &temporary {
+            tokio::fs::rename(path, target)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         reservation.commit();
         Ok(())
     }
     .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary).await;
+    if let (Err(_), Some(path)) = (&result, &temporary) {
+        let _ = tokio::fs::remove_file(path).await;
     }
     result
 }
@@ -819,9 +999,9 @@ impl AssetSource for TelegramAssetSource {
                     source,
                     &thumb,
                     thumb.size() as u64,
-                    target,
+                    DownloadTarget::Publish(target),
                     || cancelled(),
-                    |_| {},
+                    |_, _| {},
                     Some(request),
                 )
                 .await
@@ -830,9 +1010,9 @@ impl AssetSource for TelegramAssetSource {
                     source,
                     &self.media,
                     self.info.size,
-                    target,
+                    DownloadTarget::Publish(target),
                     || cancelled(),
-                    |_| {},
+                    |_, _| {},
                     Some(request),
                 )
                 .await
@@ -957,6 +1137,9 @@ async fn resolve_asset(
     thumbnail: bool,
     resolved: Option<(Client, Media)>,
 ) -> Result<(WorkspaceFile, Option<Box<dyn AssetSource>>), String> {
+    if file.file.reserved_multipart() {
+        return Err(crate::multipart::presentation::UNAVAILABLE.into());
+    }
     if file.file.encryption_state != "plain" {
         return Err("ENCRYPTED_PREVIEW_UNAVAILABLE".into());
     }
@@ -1039,8 +1222,7 @@ async fn resolve_unindexed(
         .ok_or("NETWORK_UNAVAILABLE: Reconnect to Telegram")?;
     account.validate_client(&client).await?;
     let peer = resolve_peer(&client, folder, &state.peer_cache).await?;
-    let message = client
-        .get_messages_by_id(&peer, &[message])
+    let message = crate::commands::fs::mutation_messages(&client, &peer, &[message])
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
@@ -1048,19 +1230,16 @@ async fn resolve_unindexed(
         .next()
         .ok_or("FILE_NOT_FOUND")?;
     let media = message.media().ok_or("FILE_NOT_FOUND")?;
-    if crate::commands::fs::resolve_remote_envelope(
+    crate::crypto::policy::ensure_plaintext_media(
         &account,
         &client,
         folder,
         message.id(),
         &media,
         message.text(),
+        crate::crypto::policy::PlaintextUse::Preview,
     )
-    .await?
-    .is_some()
-    {
-        return Err("ENCRYPTED_PREVIEW_UNAVAILABLE".into());
-    }
+    .await?;
     let (name, mime) = match &media {
         Media::Document(d) => (d.name().to_string(), d.mime_type().map(str::to_string)),
         Media::Photo(_) => ("Photo.jpg".into(), Some("image/jpeg".into())),
@@ -1075,6 +1254,9 @@ async fn resolve_unindexed(
         tags: Vec::new(),
         collection_ids: Vec::new(),
         file: crate::models::FileMetadata {
+            is_multipart: false,
+            part_count: None,
+            document_id: None,
             id: i64::from(message.id()),
             folder_id: folder,
             name,
@@ -1169,8 +1351,7 @@ pub(crate) async fn remote_thumbnail_at(
             .ok_or("NETWORK_UNAVAILABLE")?;
         scope.validate_client(&client).await?;
         let peer = resolve_peer(&client, folder, &state.peer_cache).await?;
-        let message = client
-            .get_messages_by_id(&peer, &[message])
+        let message = crate::commands::fs::mutation_messages(&client, &peer, &[message])
             .await
             .map_err(|e| format!("NETWORK_UNAVAILABLE: {e}"))?
             .into_iter()
@@ -1178,19 +1359,16 @@ pub(crate) async fn remote_thumbnail_at(
             .next()
             .ok_or("FILE_NOT_FOUND")?;
         let media = message.media().ok_or("FILE_NOT_FOUND")?;
-        if crate::commands::fs::resolve_remote_envelope(
+        crate::crypto::policy::ensure_plaintext_media(
             &scope,
             &client,
             folder,
             message.id(),
             &media,
             message.text(),
+            crate::crypto::policy::PlaintextUse::Preview,
         )
-        .await?
-        .is_some()
-        {
-            return Err("ENCRYPTED_PREVIEW_UNAVAILABLE".into());
-        }
+        .await?;
         let (name, mime) = match &media {
             Media::Document(d) => (d.name().to_string(), d.mime_type().map(str::to_string)),
             Media::Photo(_) => ("Photo.jpg".into(), Some("image/jpeg".into())),
@@ -1205,6 +1383,9 @@ pub(crate) async fn remote_thumbnail_at(
             tags: Vec::new(),
             collection_ids: Vec::new(),
             file: crate::models::FileMetadata {
+                is_multipart: false,
+                part_count: None,
+                document_id: None,
                 id: i64::from(message.id()),
                 folder_id: folder,
                 name,

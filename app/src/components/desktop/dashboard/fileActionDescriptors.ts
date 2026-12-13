@@ -1,9 +1,10 @@
 import type { TelegramFile, TelegramFolder } from '../../../types';
+import { renameKind } from '../../../services/fileIdentity';
 import { isMediaFile, isPdfFile } from '../../../utils';
 
-export type FilePreviewAction = 'open' | 'play' | 'view_pdf' | 'preview';
+type FilePreviewAction = 'open' | 'play' | 'view_pdf' | 'preview';
 
-export interface FileActionDescriptor {
+interface FileActionDescriptor {
   isFolder: boolean;
   canShare: boolean;
   canMove: boolean;
@@ -15,9 +16,9 @@ export function describeFileActions(file: TelegramFile): FileActionDescriptor {
   const isFolder = file.type === 'folder';
   return {
     isFolder,
-    canShare: !isFolder,
+    canShare: !isFolder && !file.is_multipart,
     canMove: !isFolder,
-    canRename: !isFolder,
+    canRename: renameKind(file) !== null,
     previewAction: isFolder
       ? 'open'
       : isMediaFile(file.name)

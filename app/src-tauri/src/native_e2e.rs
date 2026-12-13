@@ -2,7 +2,17 @@
 //!
 //! The protocol drives production storage, crypto and loopback HTTP services.
 //! It does not simulate a Tauri window or claim authenticated Telegram coverage.
+pub(crate) mod encrypted_moves;
+pub(crate) mod flood_wait;
+pub(crate) mod multipart;
+mod multipart_surfaces;
+mod offline_resume;
+mod organization;
+mod profiles;
+pub(crate) mod remote_upload;
+pub(crate) mod upload_dedup;
 mod upload_order;
+mod video_preview;
 
 use crate::commands::{download_destination, TelegramState};
 use crate::crypto::{
@@ -37,6 +47,14 @@ use tokio::sync::{Mutex, RwLock};
 
 // Allow bounded source work while lifecycle journeys exercise notifications and retention.
 const INVENTORY_FIXTURE_RECONCILIATION: Duration = Duration::from_secs(30);
+
+// Construct large fixture futures outside the caller's async frame. Calling
+// Box::pin directly in each match arm can still reserve space for every
+// temporary on the same stack in debug builds.
+#[inline(never)]
+fn on_heap<F: std::future::Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}
 
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
@@ -161,6 +179,181 @@ impl crate::vpn_optimizer::ProxySecretStore for SlowFixtureProxySecret {
 /// The folder every upload journey targets.
 const UPLOAD_FOLDER: i64 = 4242;
 
+// Control the Telegram RPCs and scan notification. Run the production
+// polling, DC migration and challenge handoff against this child's session.
+async fn fixture_qr_sign_in(
+    app: &tauri::App,
+    session: &SqliteSession,
+    attempt: u64,
+    outcome: &str,
+) -> Result<Value, String> {
+    use grammers_mtsender::InvocationError;
+    use grammers_session::updates::UpdatesLike;
+    use grammers_tl_types::{enums, types};
+    let state = app.state::<TelegramState>();
+    let feed = state.scheduled_receipts.connect();
+    let original_dc = session.home_dc_id();
+    let mut imports = 0;
+    let mut exports = 0;
+    let password_needed = || {
+        InvocationError::Rpc(
+            types::RpcError {
+                error_code: 401,
+                error_message: "SESSION_PASSWORD_NEEDED".into(),
+            }
+            .into(),
+        )
+    };
+    let mut step = async |starting| {
+        crate::commands::auth::handle_qr_login_token(
+            None,
+            &state,
+            attempt,
+            starting,
+            async |_| {
+                exports += 1;
+                if starting {
+                    Ok(types::auth::LoginToken {
+                        token: vec![1],
+                        expires: i32::MAX,
+                    }
+                    .into())
+                } else if outcome == "direct" {
+                    Err(password_needed())
+                } else {
+                    Ok(types::auth::LoginTokenMigrateTo {
+                        dc_id: 4,
+                        token: vec![42],
+                    }
+                    .into())
+                }
+            },
+            async |_, dc, token| {
+                imports += 1;
+                assert_eq!(dc, 4);
+                assert_eq!(token, vec![42]);
+                if outcome == "success" {
+                    return Ok(types::auth::LoginTokenSuccess {
+                        authorization: types::auth::Authorization {
+                            setup_password_required: false,
+                            otherwise_relogin_days: None,
+                            tmp_sessions: None,
+                            future_auth_token: None,
+                            user: types::UserEmpty { id: 101 }.into(),
+                        }
+                        .into(),
+                    }
+                    .into());
+                }
+                if outcome == "reconnect_import" {
+                    state.sync_readiness.invalidate();
+                }
+                if outcome == "cancel_import" {
+                    crate::commands::cmd_auth_cancel_code(app.state())
+                        .await
+                        .unwrap();
+                }
+                Err(password_needed())
+            },
+            async |_| {
+                let expected = if outcome == "direct" { original_dc } else { 4 };
+                if session.home_dc_id() != expected {
+                    return Err("Challenge requested on the wrong DC".into());
+                }
+                Ok(fixture_password_challenge("qr hint"))
+            },
+        )
+        .await
+    };
+    let initial = step(true).await?;
+    let waiting = step(false).await?;
+    feed.observe(UpdatesLike::Updates(
+        types::UpdateShort {
+            update: enums::Update::LoginToken,
+            date: 1,
+        }
+        .into(),
+    ));
+    let (reply, failure) = match step(false).await {
+        Ok(reply) => (Some(reply), None),
+        Err(error) => (None, Some(error)),
+    };
+    Ok(json!({
+        "error":failure,
+        "initial":initial, "waiting":waiting, "reply":reply, "imports":imports,
+        "exports":exports, "originalDc":original_dc, "dc":session.home_dc_id(),
+    }))
+}
+
+// Run the real settings commands alongside a signed loopback receipt. The
+// integration profile is disposable and neither local server is enabled.
+#[cfg(desktop)]
+async fn persist_settings_concurrently(
+    app: tauri::AppHandle,
+    root: PathBuf,
+    data: PathBuf,
+    request: Value,
+) -> Result<Value, String> {
+    use crate::commands::{api_settings, supporter, webdav_settings};
+    api_settings::cmd_update_api_settings(false, 8550, app.clone()).await?;
+    webdav_settings::cmd_update_webdav_settings(false, 8551, false, None, app.clone()).await?;
+    #[cfg(unix)]
+    {
+        // Model older permissive settings even on hosts with a strict umask.
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["api_settings.json", "webdav_settings.json"] {
+            std::fs::set_permissions(data.join(name), std::fs::Permissions::from_mode(0o644))
+                .map_err(error)?;
+        }
+    }
+
+    let writers = ["rest", "rest", "dav", "dav", "quota", "receipt"];
+    let ready = Arc::new(std::sync::Barrier::new(writers.len()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for writer in writers {
+        let ready = ready.clone();
+        let app = app.clone();
+        let root = root.clone();
+        let request = request.clone();
+        tasks.spawn_blocking(move || {
+            ready.wait();
+            tokio::runtime::Handle::current().block_on(async move {
+                let hash = match writer {
+                    "rest" => {
+                        let key = api_settings::cmd_regenerate_api_key(app).await?;
+                        Some(api_settings::hash_key(&key))
+                    }
+                    "dav" => {
+                        let link = webdav_settings::cmd_regenerate_webdav_token(app).await?;
+                        Some(webdav_settings::hash_token(&link.token))
+                    }
+                    "quota" => {
+                        app.state::<Arc<crate::bandwidth::BandwidthManager>>()
+                            .set_limit(131072)?;
+                        None
+                    }
+                    "receipt" => {
+                        if supporter::fixture_local_receipt(&root, &request).await? != true {
+                            return Err("Fixture receipt was not delivered".to_string());
+                        }
+                        None
+                    }
+                    _ => unreachable!(),
+                };
+                Ok((writer, hash))
+            })
+        });
+    }
+    let mut result = json!({"data":data,"rest":[],"dav":[]});
+    while let Some(done) = tasks.join_next().await {
+        let (writer, hash) = done.map_err(error)??;
+        if let Some(hash) = hash {
+            result[writer].as_array_mut().unwrap().push(json!(hash));
+        }
+    }
+    Ok(result)
+}
+
 // Only the Telegram challenge exchange is synthetic. The command consumes the
 // real native token, checks the session generation and persists the verified peer.
 fn fixture_password_challenge(marker: &str) -> grammers_client::types::PasswordToken {
@@ -187,11 +380,16 @@ fn disconnected() -> Arc<TelegramState> {
         client: Arc::new(Mutex::new(None)),
         session: Arc::new(Mutex::new(None)),
         phone_login: Arc::new(Mutex::new(None)),
+        qr_pending: Default::default(),
         password_token: Arc::new(Mutex::new(None)),
         api_id: Arc::new(Mutex::new(None)),
         auth_attempt_counter: Arc::new(AtomicU64::new(0)),
+        flood_wait_until_ms: Default::default(),
+        flood_notify: Default::default(),
+        flood_owners: Default::default(),
         sync_readiness: Default::default(),
         runner_shutdown: Arc::new(std::sync::Mutex::new(None)),
+        runner_done: Arc::new(tokio::sync::Mutex::new(None)),
         runner_count: Arc::new(AtomicU32::new(0)),
         #[cfg(desktop)]
         scheduled_receipts: Default::default(),
@@ -326,7 +524,10 @@ async fn fixture_media(
         let mut bytes = vec![0; crypto::policy::MAX_HEADER_LENGTH];
         let count = file.read(&mut bytes).await.unwrap();
         bytes.truncate(count);
-        let header = EnvelopeHeader::parse(&bytes).unwrap();
+        let header = match EnvelopeHeader::parse(&bytes) {
+            Ok(header) => header,
+            Err(error) => return actix_web::HttpResponse::BadRequest().body(error.to_string()),
+        };
         let record = crate::server::EncryptedStreamRecord {
             header: bytes[..header.core.header_length as usize].to_vec(),
             plaintext_size: header.core.total_plaintext_length,
@@ -364,6 +565,18 @@ async fn fixture_media(
         Some(account),
         move |start| fixture_download(source, start, query.fail_after, query.delay_ms, checkpoint),
     )
+}
+
+// Scoped to the requesting child command. No real Telegram runner is
+// started, so a cold-cache header probe cannot succeed unnoticed.
+tokio::task_local! {
+    pub(crate) static PREVIEW_SOURCE: PreviewSource;
+}
+
+pub(crate) struct PreviewSource {
+    pub message: grammers_client::types::Message,
+    pub downloaded: Arc<AtomicU64>,
+    pub bytes: &'static [u8],
 }
 
 fn archive_fixture_chunks(
@@ -774,6 +987,9 @@ fn fixture_asset(
         tags: Vec::new(),
         collection_ids: Vec::new(),
         file: crate::models::FileMetadata {
+            is_multipart: false,
+            part_count: None,
+            document_id: None,
             id,
             folder_id: folder,
             name: request["filename"]
@@ -925,6 +1141,9 @@ impl crate::local_search::Source for InventorySearchSource {
                         tags: overlay.tags.clone(),
                         collection_ids: overlay.collections.clone(),
                         file: crate::models::FileMetadata {
+                            is_multipart: false,
+                            part_count: None,
+                            document_id: None,
                             id: i64::from(remote.id),
                             folder_id: Some(*id),
                             name: remote.name.clone(),
@@ -1201,9 +1420,33 @@ struct Driver {
 }
 
 impl Driver {
+    fn profile_root(&mut self, request: &Value) -> Result<PathBuf, String> {
+        if request["integrationProfile"] != true {
+            return Ok(self.root.clone());
+        }
+        if !self.root.join(".integration-home").is_file() {
+            return Err("Expected an integration profile".into());
+        }
+        let data = self.sync_app()?.path().app_data_dir().map_err(error)?;
+        if !data.starts_with(&self.root) {
+            return Err("Profile must resolve inside fixture".into());
+        }
+        Ok(data)
+    }
+
     fn sync_app(&mut self) -> Result<&tauri::App, String> {
         if self.sync_app.is_none() {
             let mut context = crate::application_context();
+            if self.root.join(".integration-home").is_file() {
+                // Recovery journeys opt in to the same isolated profile after
+                // restarting the child. Other fixtures keep unique identities.
+                let id = match std::fs::read_to_string(self.root.join(".fixture-profile-id")) {
+                    Ok(id) => uuid::Uuid::parse_str(&id).map_err(error)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => uuid::Uuid::new_v4(),
+                    Err(e) => return Err(error(e)),
+                };
+                context.config_mut().identifier = format!("org.telegramdrive.fixture.{id}");
+            }
             context.config_mut().app.windows.clear();
             context.config_mut().app.tray_icon = None;
             let app = tauri::Builder::default()
@@ -1211,7 +1454,11 @@ impl Driver {
                 .plugin(tauri_plugin_store::Builder::default().build())
                 .build(context)
                 .map_err(error)?;
-            let db = crate::db::init_db_at(&self.root)?;
+            let db = if self.root.join(".profiles-fixture").is_file() {
+                profiles::boot(self, &app)?
+            } else {
+                crate::db::init_db_at(&self.root)?
+            };
             app.manage(disconnected().as_ref().clone());
             app.manage(db.clone());
             app.manage(self.crypto.clone());
@@ -1342,6 +1589,7 @@ impl Driver {
                         relative_path: "replacement.txt".into(),
                         old_message_id: 41,
                         new_message_id: 42,
+                        new_document_identity: None,
                         old_remote_hash: Some("preserve-the-existing-remote-version".into()),
                     }],
                 )
@@ -1380,6 +1628,45 @@ impl Driver {
 
     async fn dispatch(&mut self, request: Value) -> Result<Value, String> {
         let command = text(&request, "command")?.to_owned();
+        if command == "offline_export_pack_fixture" {
+            return crate::file_export::fixture::pack(&self.root, &request);
+        }
+        if command == "offline_export_selection" {
+            return on_heap(|| crate::file_export::fixture::run(&self.root, &request)).await;
+        }
+        if command == "offline_resume_source" {
+            return offline_resume::run(&self.root, &request).await;
+        }
+        if command == "offline_open_item" {
+            return serde_json::to_value(crate::file_export::open_item(
+                &child(&self.root, text(&request, "source")?)?,
+                text(&request, "file")?,
+            )?)
+            .map_err(error);
+        }
+        if command == "offline_verify_manifest" {
+            return serde_json::to_value(crate::file_export::verify_manifest(&child(
+                &self.root,
+                text(&request, "source")?,
+            )?)?)
+            .map_err(error);
+        }
+        if command == "offline_recover_file" {
+            crate::file_export::recover_local(
+                &child(&self.root, text(&request, "source")?)?,
+                &child(&self.root, text(&request, "destination")?)?,
+                request["bundle"]
+                    .as_str()
+                    .map(|name| child(&self.root, name))
+                    .transpose()?
+                    .as_deref(),
+                text(&request, "passphrase")?.as_bytes(),
+            )?;
+            return Ok(json!(true));
+        }
+        if command.starts_with("organization_") {
+            return organization::dispatch(&self.root, &request).await;
+        }
         match command.as_str() {
             "fixture_settings_store" => {
                 use tauri_plugin_store::StoreExt;
@@ -1443,6 +1730,11 @@ impl Driver {
             | "notification_transition"
             | "notification_replay"
             | "notification_deliveries" => self.dispatch_notifications(request).await,
+            "multipart_fixture" => on_heap(|| self.multipart_fixture(request)).await,
+            "encrypted_move_fixture" => on_heap(|| self.encrypted_move_fixture(request)).await,
+            "remote_upload_fixture" => on_heap(|| self.remote_upload_fixture(request)).await,
+            "flood_fixture" => on_heap(|| self.flood_fixture(request)).await,
+            "profile_fixture" => on_heap(|| self.profile_fixture(request)).await,
             "workspace_suspend"
             | "workspace_resume"
             | "workspace_seed_files"
@@ -1453,6 +1745,7 @@ impl Driver {
             | "workspace_tx_finish"
             | "database_mode"
             | "database"
+            | "qr_sign_in"
             | "password_challenge_start"
             | "password_challenge_submit"
             | "seed_account"
@@ -1460,7 +1753,7 @@ impl Driver {
             | "capture_account"
             | "validate_account"
             | "save_collection"
-            | "workspace" => self.dispatch_workspace(request).await,
+            | "workspace" => on_heap(|| self.dispatch_workspace(request)).await,
             "archive_document_reload"
             | "archive_resume_open"
             | "archive_batch_open"
@@ -1538,7 +1831,7 @@ impl Driver {
             | "asset_finish"
             | "asset_cancel"
             | "asset_clear"
-            | "thumbnail_batch" => self.dispatch_assets(request).await,
+            | "thumbnail_batch" => on_heap(|| self.dispatch_assets(request)).await,
             "traffic_clock"
             | "traffic_clock_instant"
             | "traffic_windows_clock"
@@ -1581,8 +1874,21 @@ impl Driver {
             | "start_webdav"
             | "webdav_expire_root_index"
             | "release_retained_sessions"
+            | "integration_prepare"
+            | "integration_persist_settings"
+            | "integration_archive_list"
+            | "integration_video_metadata"
+            | "integration_multipart_surface"
+            | "integration_content_upload"
+            | "integration_remote_url"
+            | "integration_enqueue_url"
+            | "integration_rotate"
+            | "integration_enable"
+            | "integration_webdav_read"
+            | "integration_file_mutation"
+            | "integration_revoke"
             | "start_api"
-            | "start_http" => self.dispatch_servers(request).await,
+            | "start_http" => on_heap(|| self.dispatch_servers(request)).await,
             "peer_queued_clear" | "peer_scan_seed" | "peer_scan_start" | "peer_scan_read"
             | "peer_scan_finish" => self.dispatch_peers(request).await,
             "vault_cleanup_fault"
@@ -1597,6 +1903,8 @@ impl Driver {
             | "vault_lock"
             | "vault_change_passphrase"
             | "vault_export"
+            | "vault_import_command"
+            | "vault_stage_and_lock"
             | "vault_recover"
             | "vault_verify_recovery"
             | "vault_identity"
@@ -1610,11 +1918,20 @@ impl Driver {
             "staging_root" | "log_start" | "log_emit" | "startup_failure_message" => {
                 self.dispatch_diagnostics(request).await
             }
+            "convert_video_cache" => {
+                crate::transcode::encoding_fixture::convert(&self.root, request["real"] == true)
+                    .await
+            }
+            "evict_video_cache" => crate::transcode::encoding_fixture::evict(&self.root).await,
+            "renamed_video_preview" => on_heap(|| self.renamed_video()).await,
             "sync_seed_pair"
             | "sync_set_preferences"
             | "sync_cycle"
+            | "sync_execute"
             | "sync_record"
-            | "sync_state" => self.dispatch_sync(request).await,
+            | "sync_cleanup_seed"
+            | "sync_cleanup_run"
+            | "sync_state" => on_heap(|| self.dispatch_sync(request)).await,
             "video_upload_prepare"
             | "video_upload_start"
             | "video_upload_observe"
@@ -1630,6 +1947,7 @@ impl Driver {
             | "transfers"
             | "retry_failed_upload"
             | "transfer_retry_snapshot"
+            | "transfer_activity"
             | "claim_transfer_jobs"
             | "fixture_transfer_limits"
             | "fixture_publish_upload"
@@ -1864,15 +2182,25 @@ impl Driver {
                 let counts = crate::workspace::test_account_validation_counts();
                 Ok(json!({"fallbackReads":counts.0,"validations":counts.1}))
             },
-            "password_challenge_start" => {
+            "qr_sign_in" | "password_challenge_start" => {
                 let session = crate::workspace::open_session(&self.root).map_err(error)?;
                 crate::workspace::register_session(&self.root, &session)?;
                 // The fixture never starts a network runner.
                 let pool = grammers_mtsender::SenderPool::new(session.clone(), 1);
-                let state = self.sync_app()?.state::<TelegramState>();
+                let app = self.sync_app()?;
+                let state = app.state::<TelegramState>();
                 *state.client.lock().await = Some(grammers_client::Client::new(&pool));
-                *state.session.lock().await = Some(session);
-                *state.password_token.lock().await = Some(fixture_password_challenge("first"));
+                *state.session.lock().await = Some(session.clone());
+                let (attempt, _) = crate::commands::auth::replace_auth_attempt(&state).await;
+                if request["command"] == "qr_sign_in" {
+                    // Close the unused runner. Optional updates.getState fails
+                    // immediately as on a disconnect, without network traffic.
+                    drop(pool);
+                    return fixture_qr_sign_in(app, &session, attempt, text(&request, "outcome")?).await;
+                }
+                *state.password_token.lock().await = Some(crate::commands::auth::PasswordChallenge::new(
+                    state.sync_readiness.generation(), attempt, fixture_password_challenge("first"),
+                ));
                 Ok(Value::Null)
             }
             "password_challenge_submit" => {
@@ -1880,6 +2208,7 @@ impl Driver {
                 let app = self.sync_app()?;
                 let state = app.state::<TelegramState>();
                 let result = crate::commands::auth::submit_two_step_password(
+                    None,
                     &state,
                     async |_, token| {
                         if outcome == "accept_renewed" && token.hint() == Some("renewed") {
@@ -1905,7 +2234,7 @@ impl Driver {
                     .as_i64()
                     .filter(|value| *value > 0)
                     .ok_or("Invalid fixture owner")?;
-                let root=if let Some(root)=request["root"].as_str() {child(&self.root,root)?} else {self.root.clone()};
+                let root=if let Some(root)=request["root"].as_str() {child(&self.root,root)?} else {self.profile_root(&request)?};
                 if let Ok(previous) = crate::workspace::current_owner(&root) {
                     if previous != owner { crate::external_files::invalidate_account(&root, previous)?; }
                 }
@@ -2003,7 +2332,7 @@ impl Driver {
                     archive_fixture_chunks(source),
                     setup,
                     filename.to_owned(),
-                    crate::commands::archive::detect_archive_type(filename),
+                    crate::commands::archive::detect_archive_type(filename)?,
                 )
                 .await?;
                 if request["command"] == "archive_batch_open" {
@@ -2183,7 +2512,7 @@ impl Driver {
             }
             "listing_rename" => {
                 let account = AccountGuard::open(&self.root, Some(text(&request, "owner")?))?;
-                crate::workspace::remote_changes::record(
+                crate::workspace::remote_changes::record_and_invalidate(
                     &account,
                     vec![crate::workspace::remote_changes::Change::Rename {
                         folder: request["folder"].as_i64(),
@@ -3386,6 +3715,9 @@ impl Driver {
                     tags: Vec::new(),
                     collection_ids: Vec::new(),
                     file: crate::models::FileMetadata {
+                        is_multipart: false,
+                        part_count: None,
+                        document_id: None,
                         id,
                         folder_id: None,
                         name: request["filename"].as_str().unwrap_or("fixture.png").into(),
@@ -3830,7 +4162,9 @@ impl Driver {
                 let port = self
                     .network
                     .effective_proxy_url()
-                    .and_then(|url| url.strip_prefix("socks5://127.0.0.1:")?.parse::<u16>().ok());
+                    .and_then(|url| reqwest::Url::parse(&url).ok())
+                    .filter(|url| url.scheme() == "socks5" && url.host_str() == Some("127.0.0.1"))
+                    .and_then(|url| url.port());
                 Ok(json!(port))
             }
             "traffic_proxy_matches" => Ok(json!(
@@ -4220,16 +4554,18 @@ impl Driver {
                 let listener = crate::server::bind_stream_listener(preferred).map_err(error)?;
                 let address = listener.local_addr().map_err(error)?;
                 let server = crate::server::start_server_with_listener(
-                    disconnected(),
-                    "synthetic-e2e-stream-token".into(),
-                    crate::db::init_db_at(&self.root)?,
-                    Arc::new(crate::transcode::TranscodeManager::new(
-                        self.root.join("transcode"),
-                    )),
-                    self.crypto.clone(),
-                    self.root.clone(),
-                    self.network.clone(),
-                    self.bandwidth.clone(),
+                    crate::server::StreamContext {
+                        state: disconnected(),
+                        token: "synthetic-e2e-stream-token".to_string().into(),
+                        db_pool: crate::db::init_db_at(&self.root)?,
+                        transcode_manager: Arc::new(crate::transcode::TranscodeManager::new(
+                            self.root.join("transcode"),
+                        )),
+                        crypto_state: self.crypto.clone(),
+                        account_root: self.root.clone(),
+                        network: self.network.clone(),
+                        bandwidth: self.bandwidth.clone(),
+                    },
                     listener,
                 )
                 .map_err(error)?;
@@ -4264,8 +4600,11 @@ impl Driver {
                         .ok_or("Invalid created")?;
                         let name = file["name"].as_str().ok_or("Missing name")?.to_string();
                         Ok(crate::api_catalog::ApiFile {
+                            is_multipart: false,
+                            part_count: None,
                             id: file["id"].as_i64().ok_or("Missing id")?,
                             folder_id: file["folder"].as_i64(),
+                            document_id: file["documentId"].as_i64(),
                             document_name: file["uploadedAs"].as_str().unwrap_or(&name).to_string(),
                             name,
                             size: file["size"].as_u64().ok_or("Missing size")?,
@@ -4283,11 +4622,17 @@ impl Driver {
                     files,
                     request["complete"].as_bool().unwrap_or(true),
                 );
+                if request["mutable"] == true {
+                    crate::api_catalog::fixture_allow_mutations(AccountGuard::open(
+                        &self.root, None,
+                    )?)?;
+                }
                 Ok(json!(true))
             }
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             "supporter_local_receipt" => {
-                crate::commands::supporter::fixture_local_receipt(&self.root, &request).await
+                let root = self.profile_root(&request)?;
+                crate::commands::supporter::fixture_local_receipt(&root, &request).await
             }
             "supporter_verify" => crate::commands::supporter::verify_issued_token(
                 text(&request, "token")?,
@@ -4295,6 +4640,251 @@ impl Driver {
                 text(&request, "servicePublicKey")?,
                 request["now"].as_i64().ok_or("Missing now")?,
             ),
+            "integration_prepare"
+            | "integration_persist_settings"
+            | "integration_archive_list"
+            | "integration_video_metadata"
+            | "integration_multipart_surface"
+            | "integration_content_upload"
+            | "integration_remote_url"
+            | "integration_enqueue_url"
+            | "integration_rotate"
+            | "integration_enable"
+            | "integration_webdav_read"
+            | "integration_file_mutation"
+            | "integration_revoke" => {
+                use crate::commands::{api_settings, webdav_settings};
+                let root = self.root.clone();
+                if !root.join(".integration-home").is_file() {
+                    return Err("Disposable integration profile required".into());
+                }
+                let network = self.network.clone();
+                let bandwidth = self.bandwidth.clone();
+                let app = self.sync_app()?.handle().clone();
+                let data = app.path().app_data_dir().map_err(error)?;
+                let cache = app.path().app_cache_dir().map_err(error)?;
+                if !data.starts_with(&root) || !cache.starts_with(&root) {
+                    return Err("Integration profile must resolve inside the fixture".into());
+                }
+                match text(&request, "command")? {
+                    "integration_webdav_read" => Ok(
+                        json!({"settings":webdav_settings::cmd_get_webdav_settings(app).await?, "data":data}),
+                    ),
+                    "integration_prepare" => {
+                        std::fs::create_dir_all(&data).map_err(error)?;
+                        std::fs::copy(root.join("telegram.session"), data.join("telegram.session"))
+                            .map_err(error)?;
+                        app.manage(network);
+                        app.manage(bandwidth);
+                        app.manage(crate::ApiServerLifecycle(
+                            crate::server_lifecycle::LocalServerLifecycle::new(),
+                        ));
+                        app.manage(crate::WebDavServerLifecycle(
+                            crate::server_lifecycle::LocalServerLifecycle::new(),
+                        ));
+                        Ok(json!(true))
+                    }
+                    #[cfg(desktop)]
+                    "integration_persist_settings" => {
+                        persist_settings_concurrently(app, root, data, request).await
+                    }
+                    "integration_multipart_surface" => {
+                        on_heap(|| multipart_surfaces::run(app, &request)).await
+                    }
+                    "integration_content_upload" => {
+                        on_heap(|| upload_dedup::run(app, &root, &data, &request)).await
+                    }
+                    "integration_archive_list" | "integration_video_metadata" => {
+                        use grammers_client::types::{Message, PeerMap};
+                        let session = crate::workspace::open_session(&data).map_err(error)?;
+                        crate::workspace::register_session(&data, &session)?;
+                        let pool = grammers_mtsender::SenderPool::new(session.clone(), 1);
+                        let client = grammers_client::Client::new(&pool);
+                        drop(pool);
+                        let state = app.state::<TelegramState>();
+                        *state.client.lock().await = Some(client.clone());
+                        *state.session.lock().await = Some(session);
+                        let video = request["command"] == "integration_video_metadata";
+                        let bytes: &[u8] = if video && request["plain"] == true {
+                            include_bytes!("../tests/fixtures/video-upload/synthetic-h264.mp4")
+                        } else if !video && request["plain"] == true {
+                            include_bytes!("../test-support/archives/solid-two-files.7z")
+                        } else {
+                            include_bytes!("../test-support/crypto-vectors/current-envelope.tdenc")
+                        };
+                        let downloaded = Arc::new(AtomicU64::new(0));
+                        let row = raw_inventory_row(&json!({
+                            "name":request["name"], "caption":request["caption"],
+                            "size":request["size"].as_u64().unwrap_or(bytes.len() as u64),
+                            "mime":if video {"video/mp4"} else if request["plain"] == true {"application/octet-stream"} else {"application/zip"}
+                        }));
+                        let fixture = PreviewSource {
+                            message: Message::from_raw(&client, row.0, None, &PeerMap::new([], [])),
+                            downloaded: downloaded.clone(),
+                            bytes,
+                        };
+                        let result = PREVIEW_SOURCE
+                            .scope(fixture, async {
+                                if video {
+                                    crate::commands::video_metadata::cmd_get_video_metadata(
+                                        1,
+                                        None,
+                                        state,
+                                        app.clone(),
+                                        app.state(),
+                                    )
+                                    .await
+                                    .map(|metadata| json!(metadata))
+                                } else if let Some(index) = request["entry"].as_u64() {
+                                    crate::commands::archive::cmd_extract_archive_entry(
+                                        1,
+                                        None,
+                                        index as usize,
+                                        app.clone(),
+                                        state,
+                                        app.state(),
+                                    )
+                                    .await
+                                    .map(|entry| json!(entry))
+                                } else {
+                                    crate::commands::archive::cmd_list_archive_contents(
+                                        1,
+                                        None,
+                                        app.clone(),
+                                        state,
+                                        app.state(),
+                                    )
+                                    .await
+                                    .map(|entries| json!(entries))
+                                }
+                            })
+                            .await;
+                        Ok(json!({
+                            "metadata":result.as_ref().ok(),
+                            "error":result.as_ref().err(),
+                            "downloaded":downloaded.load(std::sync::atomic::Ordering::SeqCst)
+                        }))
+                    }
+                    "integration_remote_url" => {
+                        // Exercise IPC without a live remote or Telegram session. A malformed
+                        // URL is a second independent refusal before any network request.
+                        let result = crate::commands::fs::cmd_upload_from_url(
+                            String::new(),
+                            None,
+                            text(&request, "id")?.to_owned(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            app.clone(),
+                            app.state(),
+                            app.state(),
+                            app.state(),
+                            app.state(),
+                            app.state(),
+                            Some("101".into()),
+                            None,
+                        )
+                        .await?;
+                        Ok(json!(result))
+                    }
+                    "integration_enqueue_url" => {
+                        use crate::transfer_engine::{cmd_transfer_enqueue_many, TransferEngine};
+                        if app.try_state::<Arc<TransferEngine>>().is_none() {
+                            app.manage(TransferEngine::initialize(app.clone())?);
+                        }
+                        let job = serde_json::from_value(json!({
+                            "id": text(&request, "id")?, "ownerId": "101",
+                            "direction": "upload", "kind": "url_upload",
+                            "filename": "test.bin", "url": "https://example.invalid/test.bin",
+                            "initialStatus": "paused"
+                        }))
+                        .map_err(error)?;
+                        let jobs = cmd_transfer_enqueue_many(vec![job], app.state()).await?;
+                        let paths = app.state::<Arc<TransferEngine>>().active_paths().await;
+                        Ok(json!({"jobs": jobs, "paths": paths}))
+                    }
+                    "integration_file_mutation" => {
+                        let owner = text(&request, "owner")?.to_owned();
+                        let account = AccountGuard::open(&root, Some(&owner))?;
+                        let message = request["id"]
+                            .as_i64()
+                            .and_then(|id| i32::try_from(id).ok())
+                            .ok_or("Expected file ID")?;
+                        let result = crate::workspace::with_operation_account(&account, async {
+                            if let Some(name) = request["name"].as_str() {
+                                crate::commands::fs::cmd_rename_file(
+                                    message,
+                                    None,
+                                    name.to_owned(),
+                                    app.state(),
+                                    Some(false),
+                                    app.clone(),
+                                    Some(owner),
+                                )
+                                .await
+                            } else {
+                                crate::commands::fs::cmd_delete_file(
+                                    message,
+                                    None,
+                                    app.state(),
+                                    app.state(),
+                                    app.clone(),
+                                    Some(owner),
+                                )
+                                .await
+                            }
+                        })
+                        .await?;
+                        Ok(json!(result))
+                    }
+                    "integration_revoke" => {
+                        crate::commands::sharing::cmd_revoke_share(
+                            app.clone(),
+                            Some(text(&request, "owner")?.to_owned()),
+                            text(&request, "id")?.to_owned(),
+                            app.state::<crate::db::DbConnection>(),
+                        )
+                        .await?;
+                        Ok(json!(true))
+                    }
+                    "integration_rotate" => match text(&request, "service")? {
+                        "rest" => Ok(json!(api_settings::cmd_regenerate_api_key(app).await?)),
+                        "dav" => Ok(json!(
+                            webdav_settings::cmd_regenerate_webdav_token(app)
+                                .await?
+                                .token
+                        )),
+                        _ => Err("Unknown service".into()),
+                    },
+                    _ => {
+                        let enabled = request["enabled"]
+                            .as_bool()
+                            .ok_or("Expected enabled flag")?;
+                        let port = request["port"]
+                            .as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .ok_or("Invalid port")?;
+                        match text(&request, "service")? {
+                            "rest" => Ok(json!(
+                                api_settings::cmd_update_api_settings(enabled, port, app).await?
+                            )),
+                            "dav" => Ok(json!(
+                                webdav_settings::cmd_update_webdav_settings(
+                                    enabled,
+                                    port,
+                                    false,
+                                    request["exposeUnlockedEncrypted"].as_bool(),
+                                    app
+                                )
+                                .await?
+                            )),
+                            _ => Err("Unknown service".into()),
+                        }
+                    }
+                }
+            }
             "start_webdav" => {
                 // The WebDAV server exactly as the application serves it;
                 // only the Telegram connection is absent.
@@ -4302,7 +4892,11 @@ impl Driver {
                 let address = listener.local_addr().map_err(error)?;
                 let staging = self.root.join("webdav-staging");
                 std::fs::create_dir_all(&staging).map_err(error)?;
-                let state = disconnected();
+                let state = if request["encryptedFixture"] == true {
+                    Arc::new(self.sync_app()?.state::<TelegramState>().inner().clone())
+                } else {
+                    disconnected()
+                };
                 if request["retainSession"] == true {
                     // Match a live runner's session lifetime, without a Telegram client.
                     let session = crate::workspace::open_session(&self.root).map_err(error)?;
@@ -4310,6 +4904,15 @@ impl Driver {
                     *state.session.lock().await = Some(session);
                     self.retained_sessions.push(state.clone());
                 }
+                let lifecycle = self
+                    .sync_app
+                    .as_ref()
+                    .and_then(|app| {
+                        app.try_state::<crate::WebDavServerLifecycle>()
+                            .map(|l| l.0.clone())
+                    })
+                    .unwrap_or_else(crate::server_lifecycle::LocalServerLifecycle::new);
+                let generation = lifecycle.request_restart();
                 let filesystem = crate::webdav::TelegramDavFs::new(
                     state,
                     self.bandwidth.clone(),
@@ -4319,7 +4922,13 @@ impl Driver {
                     self.root.clone(),
                 )
                 .with_remote_error(request["remoteError"].as_str().map(str::to_string))
-                .with_catalog_fixture(request["catalogFixture"] == true);
+                .with_catalog_fixture(request["catalogFixture"] == true)
+                .with_unlocked_encrypted(
+                    self.crypto.clone(),
+                    request["exposeUnlockedEncrypted"] == true,
+                    lifecycle,
+                    generation,
+                );
                 self.webdav_filesystems.push(filesystem.clone());
                 let server = crate::webdav::serve(
                     listener,
@@ -4359,7 +4968,7 @@ impl Driver {
                             .as_str()
                             .map(crate::commands::api_settings::hash_key),
                         cache_dirs: crate::api_routes::CacheDirs {
-                            account_root: self.root.clone(),
+                            account_root: self.profile_root(&request)?,
                             thumbnail_dir: self.root.join("thumbnails"),
                             preview_dir: self.root.join("previews"),
                         },
@@ -4376,16 +4985,18 @@ impl Driver {
                 let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(error)?;
                 let address = listener.local_addr().map_err(error)?;
                 let server = crate::server::start_server_with_listener(
-                    disconnected(),
-                    "synthetic-e2e-stream-token".into(),
-                    crate::db::init_db_at(&self.root)?,
-                    Arc::new(crate::transcode::TranscodeManager::new(
-                        self.root.join("transcode"),
-                    )),
-                    self.crypto.clone(),
-                    self.root.clone(),
-                    self.network.clone(),
-                    self.bandwidth.clone(),
+                    crate::server::StreamContext {
+                        state: disconnected(),
+                        token: "synthetic-e2e-stream-token".to_string().into(),
+                        db_pool: crate::db::init_db_at(&self.root)?,
+                        transcode_manager: Arc::new(crate::transcode::TranscodeManager::new(
+                            self.root.join("transcode"),
+                        )),
+                        crypto_state: self.crypto.clone(),
+                        account_root: self.root.clone(),
+                        network: self.network.clone(),
+                        bandwidth: self.bandwidth.clone(),
+                    },
                     listener,
                 )
                 .map_err(error)?;
@@ -4661,6 +5272,72 @@ impl Driver {
                     .map_err(error)?;
                 std::fs::write(self.root.join("recovery.bundle"), bundle).map_err(error)?;
                 Ok(json!(true))
+            }
+            "vault_stage_and_lock" => {
+                let app = self.sync_app()?.handle().clone();
+                let token = crate::crypto_commands::cmd_stage_file_passphrase(
+                    "private file fixture passphrase".into(),
+                    app.state(),
+                )
+                .await?;
+                crate::crypto_commands::cmd_lock_vault(app.state(), app.clone()).await?;
+                Ok(json!(token))
+            }
+            "vault_import_command" => {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                use tauri::Listener;
+                let app = self.sync_app()?.handle().clone();
+                let bundle = STANDARD
+                    .encode(std::fs::read(self.root.join("recovery.bundle")).map_err(error)?);
+                let pass = text(&request, "passphrase")?.to_owned();
+                let target = text(&request, "vaultPassphrase")?.to_owned();
+                let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let observed = events.clone();
+                let listener = app.listen("vault-unlocked", move |event| {
+                    observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(event.payload().to_owned());
+                });
+                let import = crate::crypto_commands::cmd_import_vault_recovery(
+                    bundle,
+                    pass,
+                    Some(target),
+                    Some(true),
+                    Some(false),
+                    app.state(),
+                    app.clone(),
+                );
+                let result = if request["revoke"] == true {
+                    let started = self.root.join("recovery-import.started");
+                    let release = self.root.join("recovery-import.release");
+                    self.crypto
+                        .install_prepare_gate(started.clone(), release.clone());
+                    let revoke = async {
+                        tokio::time::timeout(Duration::from_secs(10), async {
+                            while !started.is_file() {
+                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            }
+                        })
+                        .await
+                        .map_err(error)?;
+                        crate::crypto_commands::cmd_lock_vault(app.state(), app.clone()).await?;
+                        std::fs::write(release, b"continue").map_err(error)
+                    };
+                    let (result, revoked) = tokio::join!(import, revoke);
+                    revoked?;
+                    result
+                } else {
+                    import.await
+                };
+                app.unlisten(listener);
+                let payloads = events
+                    .lock()
+                    .map_err(error)?
+                    .iter()
+                    .map(|s| serde_json::from_str::<Value>(s).map_err(error))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(json!({"error":result.err(),"locked":self.crypto.is_locked(),"events":payloads}))
             }
             "vault_recover" => {
                 let bundle = std::fs::read(self.root.join("recovery.bundle")).map_err(error)?;
@@ -5013,9 +5690,94 @@ impl Driver {
                     "baselined": prepared.baselined,
                     "localFiles": prepared.local.len(),
                     "remoteFiles": prepared.remote.len(),
+                    "multipart_skipped": prepared.multipart_skipped,
                 });
                 self.planned_sync = Some((pair_id, prepared));
                 Ok(summary)
+            }
+            "sync_execute" => {
+                // Run the prepared plan across the real executor, local
+                // staging, atomic publication and state writes.
+                let (pair_id, mut plan) = self.planned_sync.take().ok_or("Run sync_cycle first")?;
+                let db = crate::db::init_db_at(&self.root)?;
+                let pair = sync_config::load_pairs(db.clone(), false)
+                    .await?
+                    .into_iter()
+                    .find(|pair| pair.id == pair_id)
+                    .ok_or("Missing pair")?;
+                let settings = sync_config::load_settings(db.clone()).await?;
+                let app = self.sync_app()?.handle().clone();
+                let account = sync_engine::pair_account(&app, &pair)?;
+                let operations = std::mem::take(&mut plan.operations);
+                let results = on_heap(|| {
+                    sync_engine::executor::execute(
+                        &app, &db, &pair, &settings, operations, &account,
+                    )
+                })
+                .await;
+                let summary = serde_json::to_value(&results).map_err(error)?;
+                sync_engine::record_results(&db, pair_id, &plan, results, &Default::default())
+                    .await?;
+                Ok(summary)
+            }
+            "sync_cleanup_seed" => {
+                let pair = request["pairId"].as_i64().ok_or("Missing pairId")?;
+                let old: sync_engine::RemoteFile =
+                    serde_json::from_value(request["oldFile"].clone()).map_err(error)?;
+                let new: sync_engine::RemoteFile =
+                    serde_json::from_value(request["newFile"].clone()).map_err(error)?;
+                let old_tree = sync_engine::uploaded_tree(
+                    &[("replace.txt".into(), old.message_id)],
+                    std::slice::from_ref(&old),
+                );
+                let proof = crate::upload_publication::PublicationProof {
+                    message_id: new.message_id,
+                    document_id: new.media_id,
+                    stored_size: new.file_size,
+                };
+                let db = crate::db::init_db_at(&self.root)?;
+                sync_config::save_pending_cleanup(
+                    db,
+                    pair,
+                    &[sync_config::PendingCleanup {
+                        relative_path: "replace.txt".into(),
+                        old_message_id: old.message_id,
+                        new_message_id: new.message_id,
+                        old_remote_hash: old_tree
+                            .get("replace.txt")
+                            .map(|entry| entry.hash.clone()),
+                        new_document_identity: if request["legacy"] == true {
+                            None
+                        } else {
+                            proof.identity()
+                        },
+                    }],
+                )
+                .await?;
+                Ok(json!(true))
+            }
+            "sync_cleanup_run" => {
+                let pair = request["pairId"].as_i64().ok_or("Missing pairId")?;
+                let files: Vec<sync_engine::RemoteFile> =
+                    serde_json::from_value(request["remoteFiles"].clone()).map_err(error)?;
+                let db = crate::db::init_db_at(&self.root)?;
+                let account = AccountGuard::open(&self.root, None)?;
+                let deleted = std::sync::Mutex::new(Vec::new());
+                let result = sync_engine::cleanup_with(
+                    &db,
+                    pair,
+                    &account,
+                    |_| std::future::ready(Ok(files.clone())),
+                    |id| {
+                        deleted
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push(id);
+                        std::future::ready(Ok(()))
+                    },
+                )
+                .await;
+                Ok(json!({"deleted":deleted.into_inner().map_err(error)?,"error":result.err()}))
             }
             "sync_record" => {
                 // Persist the outcome of the planned cycle. The executor's
@@ -5053,7 +5815,7 @@ impl Driver {
                             "path": query.read::<String, _>(0).map_err(error)?,
                             "status": query.read::<String, _>(1).map_err(error)?,
                             "messageId": query.read::<Option<i64>, _>(2).map_err(error)?,
-                            "remoteHashRecorded": query.read::<Option<String>, _>(3).map_err(error)?.is_some_and(|hash| !hash.is_empty()),
+                            "remoteHashRecorded": query.read::<Option<String>, _>(3).map_err(error)?.is_some_and(|hash| hash.starts_with("v2:")),
                             "localMtimeRecorded": query.read::<Option<i64>, _>(4).map_err(error)?.is_some(),
                             "fileSize": query.read::<i64, _>(5).map_err(error)?,
                         }));
@@ -5121,14 +5883,18 @@ impl Driver {
                 let task = tokio::spawn(async move {
                     let result = async {
                         let Some(video) = crate::desktop_video_upload::prepare_for_account(
-                            source.to_str().ok_or("Invalid source path")?,
-                            &name,
-                            mode,
-                            "video/mp4",
+                            crate::desktop_video_upload::VideoSource {
+                                path: source.to_str().ok_or("Invalid source path")?,
+                                upload_name: &name,
+                                media_mode: mode,
+                                mime_type: "video/mp4",
+                            },
                             resource,
-                            bandwidth.clone(),
-                            &account,
-                            &mut cancel,
+                            crate::desktop_video_upload::VideoUploadContext {
+                                account: &account,
+                                bandwidth: bandwidth.clone(),
+                                cancel: &mut cancel,
+                            },
                         )
                         .await?
                         else {
@@ -5177,10 +5943,12 @@ impl Driver {
                             grammers_client::types::media::Uploaded::from_raw(raw),
                             crate::desktop_video_upload::caption(&name, filename_caption),
                             boundary.as_ref(),
-                            &account,
-                            bandwidth.clone(),
+                            crate::desktop_video_upload::VideoUploadContext {
+                                account: &account,
+                                bandwidth: bandwidth.clone(),
+                                cancel: &mut cancel,
+                            },
                             network.clone(),
-                            &mut cancel,
                         )
                         .await?;
                         Ok::<_, String>(json!({"video":true,"receipt":receipt}))
@@ -5459,6 +6227,15 @@ impl Driver {
                 );
                 Ok(json!(true))
             }
+            "transfer_activity" => {
+                let account = AccountGuard::open(&self.root, Some(text(&request, "owner")?))?;
+                let state = self.transfer_retry()?;
+                serde_json::to_value(crate::transfer_engine::activity_for_account(
+                    &account,
+                    &state.jobs,
+                )?)
+                .map_err(error)
+            }
             "transfer_retry_snapshot" => {
                 let id = text(&request, "id")?;
                 let state = self.transfer_retry()?;
@@ -5493,7 +6270,7 @@ impl Driver {
 
     /// Public fixed inputs are isolated to this native fixture process.
     async fn known_answer(&self, request: &Value) -> Result<Value, String> {
-        use crypto::envelope::header::KeySlotEntry;
+        use crypto::envelope::key_slot::SlotParameters;
         use crypto::envelope::key_slot::{wrap_dek_with_nonce, KeySlotContext};
         let uuid = [17; 16];
         let salt = [11; 16];
@@ -5506,20 +6283,22 @@ impl Driver {
             file_uuid: &uuid,
             format_version: 2,
         };
-        let wrapped =
-            wrap_dek_with_nonce(&context, &dek, &wrapping, 1, 0, 2, 0, 0, 0, &salt, nonce)
-                .map_err(error)?;
-        let slot = KeySlotEntry {
-            kind: 1,
-            slot_id: 0,
-            kdf_algorithm: 2,
-            argon2_memory_kib: 0,
-            argon2_iterations: 0,
-            argon2_parallelism: 0,
-            salt,
-            wrap_nonce: nonce,
-            wrapped_dek: wrapped,
-        };
+        let slot = wrap_dek_with_nonce(
+            &context,
+            &dek,
+            &wrapping,
+            SlotParameters {
+                kind: 1,
+                slot_id: 0,
+                kdf_algorithm: 2,
+                argon2_memory_kib: 0,
+                argon2_iterations: 0,
+                argon2_parallelism: 0,
+                salt,
+            },
+            nonce,
+        )
+        .map_err(error)?;
         let metadata = crate::commands::fs::protected_metadata_bytes(
             "fixed-answer.bin",
             true,
@@ -5558,7 +6337,7 @@ impl Driver {
         let session = EncryptionSession::new_with_keys(
             size,
             vec![slot],
-            br#"{"schema_version":1,"original_name":"private-e2e-document.bin","mime_type":"application/octet-stream"}"#.to_vec(),
+            br#"{"schema_version":1,"original_name":"private-e2e-document.bin","mime_type":"application/octet-stream"}"#.to_vec().into(),
             dek,
             uuid,
             crypto::random::random_nonce_prefix(),
@@ -5628,10 +6407,7 @@ impl Driver {
             let passphrase = request["filePassphrase"]
                 .as_str()
                 .map(|value| crypto::secret::SecretBytes::from_slice(value.as_bytes()));
-            let recorded_header = resumable
-                .session()
-                .await?
-                .and_then(|session| session.envelope_header_bytes());
+            let proof = resumable.source_proof(&source).await?;
             let mut stream = crate::commands::fs::protected_upload_stream_off_worker(
                 plaintext,
                 size,
@@ -5643,20 +6419,34 @@ impl Driver {
                     true,
                     request["syncPath"].as_str(),
                 )?,
-                recorded_header.as_deref(),
+                Some(proof),
             )
             .await?;
-            continued_envelope = stream.continued;
-            if recorded_header.is_some() && !stream.continued {
-                resumable.discard().await?;
+            // Simulate an editor replacing part 2 after validation but
+            // before the encryption reader consumes the source.
+            if request["editAfterPreparation"] == true {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut editor = std::fs::File::options()
+                    .write(true)
+                    .open(&source)
+                    .map_err(error)?;
+                let modified = editor
+                    .metadata()
+                    .map_err(error)?
+                    .modified()
+                    .map_err(error)?;
+                editor.seek(SeekFrom::Start(1_100_000)).map_err(error)?;
+                editor.write_all(b"modified").map_err(error)?;
+                editor.set_modified(modified).map_err(error)?;
             }
+            continued_envelope = stream.continued;
             resumable
                 .upload(
                     &sink,
                     &mut stream.reader,
                     stream.ciphertext_size,
                     &stream.remote_name,
-                    Some(&stream.header),
+                    stream.checkpoint.as_ref(),
                 )
                 .await
         } else {
@@ -5697,9 +6487,13 @@ impl Driver {
         let destination = child(&self.root, text(request, "destination")?)?;
         let bytes = tokio::fs::read(source).await.map_err(error)?;
         let header = EnvelopeHeader::parse(&bytes).map_err(error)?;
-        let passphrase = request["filePassphrase"]
-            .as_str()
-            .map(|value| crypto::secret::SecretBytes::from_slice(value.as_bytes()));
+        let passphrase = if let Some(token) = request["promptToken"].as_u64() {
+            Some(self.crypto.consume_prompt_secret(token).map_err(error)?)
+        } else {
+            request["filePassphrase"]
+                .as_str()
+                .map(|value| crypto::secret::SecretBytes::from_slice(value.as_bytes()))
+        };
         let key = if passphrase.is_some() {
             self.crypto.get_current_wrapping_key().ok()
         } else {
@@ -5713,7 +6507,7 @@ impl Driver {
         .await?;
         let mut plaintext = Vec::new();
         for chunk in bytes[header.core.header_length as usize..].chunks(8191) {
-            plaintext.extend(decoder.feed(chunk).map_err(error)?);
+            plaintext.extend_from_slice(&decoder.feed(chunk).map_err(error)?);
         }
         decoder.finish().map_err(error)?;
         tokio::fs::write(destination, &plaintext)
@@ -5793,7 +6587,7 @@ pub async fn run() -> Result<(), String> {
         if request["command"] == "shutdown" {
             break;
         }
-        let response = match driver.dispatch(request).await {
+        let response = match on_heap(|| driver.dispatch(request)).await {
             Ok(value) => json!({"ok":true,"value":value}),
             Err(message) => json!({"ok":false,"error":message}),
         };

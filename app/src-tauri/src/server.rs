@@ -86,10 +86,18 @@ impl<T: Clone> MediaResolutionCache<T> {
     }
 }
 
+mod multipart_http;
+
 /// Holds the per-session streaming token for Actix validation
 pub struct StreamTokenData {
-    pub token: String,
+    pub token: crate::commands::streaming::StreamToken,
     media_cache: MediaResolutionCache<grammers_client::types::Message>,
+}
+
+impl StreamTokenData {
+    pub(crate) fn accepts(&self, candidate: &str) -> bool {
+        self.token.accepts(candidate)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -503,6 +511,27 @@ where
     if account.validate().is_err() {
         return HttpResponse::NotFound().finish();
     }
+    let header = match EnvelopeHeader::parse(&record.header) {
+        Ok(header) => header,
+        Err(error) => {
+            return HttpResponse::BadRequest()
+                .body(format!("Encrypted media header is invalid: {error}"));
+        }
+    };
+    if header.core.total_plaintext_length != record.plaintext_size {
+        return HttpResponse::UnprocessableEntity()
+            .body("Encrypted media length does not match its authenticated header");
+    }
+
+    // Validate the entire stored object before selecting even a small range.
+    // The low-level reader itself remains independent of transfer policy.
+    if let Err(error) = crate::crypto::envelope::calculate_ciphertext_length(
+        record.plaintext_size,
+        header.core.chunk_size,
+        header.core.header_length,
+    ) {
+        return HttpResponse::BadRequest().body(error.to_string());
+    }
     let (start, end, is_range) = match select_range(req, record.plaintext_size) {
         RangeSelection::Full => (0, record.plaintext_size.saturating_sub(1), false),
         RangeSelection::Partial(start, end) => (start, end, true),
@@ -512,17 +541,6 @@ where
         return HttpResponse::UnprocessableEntity().body("Encrypted media is empty");
     }
 
-    let header = match EnvelopeHeader::parse(&record.header) {
-        Ok(header) => header,
-        Err(error) => {
-            return HttpResponse::UnprocessableEntity()
-                .body(format!("Encrypted media header is invalid: {error}"));
-        }
-    };
-    if header.core.total_plaintext_length != record.plaintext_size {
-        return HttpResponse::UnprocessableEntity()
-            .body("Encrypted media length does not match its authenticated header");
-    }
     let mut decryptor = match crate::commands::fs::initialize_tdenc2_decryptor(
         &record.header,
         Some(wrapping_key),
@@ -626,7 +644,7 @@ where
             }
             let from = start.saturating_sub(plaintext_offset) as usize;
             let to = (end - plaintext_offset + 1).min(plaintext_length as u64) as usize;
-            yield Ok(web::Bytes::from(plaintext).slice(from..to));
+            yield Ok(web::Bytes::from_owner(plaintext).slice(from..to));
         }
     };
     let reservation = match crate::bandwidth::BandwidthReservation::download(
@@ -708,9 +726,9 @@ async fn stream_media(
     account_root: web::Data<crate::share_routes::ShareAccountRoot>,
     crypto_state: web::Data<crate::crypto::state::CryptoState>,
 ) -> impl Responder {
-    if query.token.as_deref() != Some(token_data.token.as_str()) {
+    let Some(token) = query.token.as_deref().filter(|t| token_data.accepts(t)) else {
         return HttpResponse::Forbidden().body("Invalid or missing stream token");
-    }
+    };
     let (folder_id_str, message_id) = path.into_inner();
     let folder_id = match folder_id_str.as_str() {
         "me" | "home" | "null" => None,
@@ -723,6 +741,11 @@ async fn stream_media(
         Ok(account) => account,
         Err(_) => return HttpResponse::NotFound().body("The streaming account is unavailable"),
     };
+    // A switch between accepting the URL and opening the guard must not
+    // grant the outgoing token access to the newly selected account.
+    if !token_data.accepts(token) {
+        return HttpResponse::Forbidden().body("Account changed");
+    }
     let Some(client) = data.client.lock().await.clone() else {
         return HttpResponse::ServiceUnavailable().body("Telegram client not connected");
     };
@@ -736,8 +759,7 @@ async fn stream_media(
                 .await
                 .map_err(|error| format!("Peer resolution failed: {error}"))?;
             account.validate()?;
-            let messages = client
-                .get_messages_by_id(&peer, &[message_id])
+            let messages = crate::commands::fs::mutation_messages(&client, &peer, &[message_id])
                 .await
                 .map_err(|error| format!("Failed to fetch message: {error}"))?;
             account.validate()?;
@@ -761,6 +783,32 @@ async fn stream_media(
     let Some(media) = message.media() else {
         return HttpResponse::NotFound().body("Media not found");
     };
+    match crate::multipart::kind(&message) {
+        crate::multipart::Kind::Slice => {
+            return HttpResponse::Forbidden().body("MULTIPART_SLICE_UNAVAILABLE")
+        }
+        crate::multipart::Kind::Manifest => {
+            let Ok(peer) = resolve_peer(&client, folder_id, &data.peer_cache).await else {
+                return HttpResponse::NotFound().finish();
+            };
+            return multipart_http::respond(
+                crate::multipart::Scope {
+                    account: &account,
+                    client: &client,
+                    peer: &peer,
+                    folder: folder_id,
+                },
+                &message,
+                &req,
+                &token_data,
+                token,
+                &crypto_state,
+                query.credential,
+            )
+            .await;
+        }
+        crate::multipart::Kind::Ordinary => {}
+    }
     let record = match encrypted_stream_record(
         &account,
         &client,
@@ -849,30 +897,23 @@ fn mime_type_from_media(media: &Media) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Explicit shared server state; no independently constructed network policy.
+/// Handles captured together when starting the loopback media server.
+pub struct StreamContext {
+    pub state: Arc<TelegramState>,
+    pub token: crate::commands::streaming::StreamToken,
+    pub db_pool: crate::db::DbConnection,
+    pub transcode_manager: Arc<TranscodeManager>,
+    pub crypto_state: crate::crypto::state::CryptoState,
+    pub account_root: std::path::PathBuf,
+    pub network: Arc<crate::vpn_optimizer::NetworkConfig>,
+    pub bandwidth: Arc<crate::bandwidth::BandwidthManager>,
+}
+
 pub async fn start_server(
-    state: Arc<TelegramState>,
+    context: StreamContext,
     port: u16,
-    token: String,
-    db_pool: crate::db::DbConnection,
-    transcode_manager: Arc<TranscodeManager>,
-    crypto_state: crate::crypto::state::CryptoState,
-    account_root: std::path::PathBuf,
-    network: Arc<crate::vpn_optimizer::NetworkConfig>,
-    bandwidth: Arc<crate::bandwidth::BandwidthManager>,
 ) -> std::io::Result<actix_web::dev::Server> {
-    let listener = bind_stream_listener(port)?;
-    start_server_with_listener(
-        state,
-        token,
-        db_pool,
-        transcode_manager,
-        crypto_state,
-        account_root,
-        network,
-        bandwidth,
-        listener,
-    )
+    start_server_with_listener(context, bind_stream_listener(port)?)
 }
 
 /// Binds the loopback media server. The preferred port keeps existing share
@@ -926,18 +967,20 @@ fn bind_loopback(port: u16) -> std::io::Result<TcpListener> {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Explicit shared server state and pre-bound listener.
 pub(crate) fn start_server_with_listener(
-    state: Arc<TelegramState>,
-    token: String,
-    db_pool: crate::db::DbConnection,
-    transcode_manager: Arc<TranscodeManager>,
-    crypto_state: crate::crypto::state::CryptoState,
-    account_root: std::path::PathBuf,
-    network: Arc<crate::vpn_optimizer::NetworkConfig>,
-    bandwidth: Arc<crate::bandwidth::BandwidthManager>,
+    context: StreamContext,
     listener: TcpListener,
 ) -> std::io::Result<actix_web::dev::Server> {
+    let StreamContext {
+        state,
+        token,
+        db_pool,
+        transcode_manager,
+        crypto_state,
+        account_root,
+        network,
+        bandwidth,
+    } = context;
     let bandwidth_data = web::Data::new(bandwidth);
     let network_data = web::Data::new(network);
     let state_data = web::Data::new(state);
@@ -962,6 +1005,7 @@ pub(crate) fn start_server_with_listener(
 
         let app = App::new()
             .wrap(cors)
+            .wrap_fn(move |req, srv| crate::local_cors::guard_host(req, srv, local_addr.port()))
             .app_data(bandwidth_data.clone())
             .app_data(network_data.clone())
             .app_data(state_data.clone())

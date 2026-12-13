@@ -1,9 +1,47 @@
+pub(crate) use crate::crypto::registry::transaction;
 use crate::db_migrations;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
 pub type DbConnection = Arc<Mutex<sqlite::Connection>>;
+
+// Suspension invalidates operations already in flight. Also count swaps so
+// work queued while suspended cannot straddle a switch or its rollback.
+static SWAPS: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> (u64, u64) {
+    (
+        crate::workspace::database_epoch(),
+        SWAPS.load(Ordering::Acquire),
+    )
+}
+
+fn check_epoch(expected: (u64, u64)) -> Result<(), String> {
+    if epoch() != expected {
+        return Err("ACCOUNT_CHANGED: Database profile changed".into());
+    }
+    Ok(())
+}
+
+/// The candidate has already opened and migrated successfully. Keep the
+/// original handle alive in the candidate for rollback without reopening it.
+pub(crate) fn switch_database(
+    current: &DbConnection,
+    candidate: &DbConnection,
+) -> Result<(), String> {
+    if Arc::ptr_eq(current, candidate) {
+        return Err("Cannot switch to the active database".into());
+    }
+    let mut live = current.lock().map_err(|_| "Database lock poisoned")?;
+    let mut staged = candidate
+        .lock()
+        .map_err(|_| "Candidate database lock poisoned")?;
+    std::mem::swap(&mut *live, &mut *staged);
+    SWAPS.fetch_add(1, Ordering::Release);
+    Ok(())
+}
 
 /// Run one complete SQLite operation on Tauri's blocking pool.
 ///
@@ -16,14 +54,18 @@ where
     T: Send + 'static,
     F: FnOnce(&sqlite::Connection) -> Result<T, String> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(move || {
+    let expected = epoch();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let connection = db
             .lock()
             .map_err(|_| "Database lock poisoned".to_string())?;
+        check_epoch(expected)?;
         operation(&connection)
     })
     .await
-    .map_err(|error| format!("Database task failed: {error}"))?
+    .map_err(|error| format!("Database task failed: {error}"))?;
+    check_epoch(expected)?;
+    result
 }
 
 /// Maximum number of retry attempts for database initialization
@@ -73,7 +115,7 @@ fn recovery_note(backup_path: Option<&std::path::Path>) -> String {
 
 pub fn init_db(app: &AppHandle) -> Result<DbConnection, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    init_db_at(&dir)
+    init_db_at(&crate::profiles::active_data_dir(&dir)?)
 }
 
 /// Initialize the same on-disk database for the desktop app and isolated native E2E driver.
@@ -141,6 +183,22 @@ pub(crate) fn init_db_at(dir: &std::path::Path) -> Result<DbConnection, String> 
         conn.execute("PRAGMA journal_mode=WAL")
             .map_err(|error| error.to_string())
     })?;
+
+    // Per-connection setting. Never change a legacy database before schema
+    // inspection and its verified backup. Existing violations can still be
+    // repaired below, once both parent tables are known to exist.
+    conn.execute("PRAGMA foreign_keys = ON")
+        .map_err(|e| e.to_string())?;
+    let enforced = {
+        let mut query = conn
+            .prepare("PRAGMA foreign_keys")
+            .map_err(|e| e.to_string())?;
+        query.next().map_err(|e| e.to_string())? == sqlite::State::Row
+            && query.read::<i64, _>(0).map_err(|e| e.to_string())? == 1
+    };
+    if !enforced {
+        return Err("Database foreign-key enforcement is unavailable".into());
+    }
 
     // Run migration (also with retry for locked-database scenarios)
     {
@@ -255,8 +313,7 @@ pub(crate) fn init_db_at(dir: &std::path::Path) -> Result<DbConnection, String> 
     }
 
     // Record an application-wide baseline only after the existing, additive
-    // initialization paths have completed. This release does not rename,
-    // remove, or rewrite user records.
+    // initialization paths have completed.
     {
         let mut last_err = String::new();
         for attempt in 0..MAX_DB_INIT_RETRIES {
@@ -398,6 +455,20 @@ pub(crate) fn init_db_at(dir: &std::path::Path) -> Result<DbConnection, String> 
 
     retry_initialization_step("share ownership migration", || {
         db_migrations::install_share_ownership(&conn)
+    })?;
+
+    // Before FK enforcement an older writer could leave baselines with no
+    // mapping, or a folder assigned to a deleted group. The repair is
+    // idempotent. Preserve every mapped baseline and every folder.
+    retry_initialization_step("foreign-key repair", || {
+        transaction(&conn, || {
+            conn.execute(
+                "DELETE FROM sync_state WHERE pair_id NOT IN (SELECT id FROM sync_pairs);
+             UPDATE folder_metadata SET group_id=NULL
+             WHERE group_id IS NOT NULL AND group_id NOT IN (SELECT id FROM groups);",
+            )
+            .map_err(|e| e.to_string())
+        })
     })?;
 
     log::info!("SQLite database initialized successfully using sqlite crate.");

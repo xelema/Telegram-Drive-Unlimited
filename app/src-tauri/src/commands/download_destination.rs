@@ -135,7 +135,7 @@ pub fn reserve_destination(
     target_os = "linux",
     target_os = "android"
 ))]
-fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
     let destination = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
@@ -190,7 +190,7 @@ fn move_file(source: &Path, destination: &Path, replace: bool) -> io::Result<()>
 }
 
 #[cfg(target_os = "windows")]
-fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
     move_file(source, destination, false)
 }
 
@@ -201,7 +201,7 @@ fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
     target_os = "android",
     target_os = "windows"
 )))]
-fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replace(source: &Path, destination: &Path) -> io::Result<()> {
     std::fs::hard_link(source, destination)?;
     // Publication succeeded; a source cleanup error must not re-run the download.
     let _ = std::fs::remove_file(source);
@@ -235,17 +235,40 @@ pub fn publish(
     policy: DownloadCollisionPolicy,
     account: Option<&crate::workspace::AccountGuard>,
 ) -> Result<DownloadPublication, String> {
+    publish_with_move(source, destination, policy, account, move_verified_file)
+}
+
+fn move_verified_file(
+    source: &Path,
+    destination: &Path,
+    policy: DownloadCollisionPolicy,
+) -> io::Result<()> {
+    if policy == DownloadCollisionPolicy::Replace {
+        replace_download_file(source, destination)
+    } else {
+        rename_without_replace(source, destination)
+    }
+}
+
+/// Directory scans and syncs stay outside the lock. Only the atomic
+/// publication itself holds the owner and vault authorization fences.
+#[cfg(desktop)]
+pub(crate) fn publish_multipart(
+    source: &Path,
+    destination: &Path,
+    policy: DownloadCollisionPolicy,
+    account: &crate::workspace::AccountGuard,
+    auth: &crate::multipart::download::Authorization,
+) -> Result<DownloadPublication, String> {
     publish_with_move(
         source,
         destination,
         policy,
-        account,
+        Some(account),
         |source, destination, policy| {
-            if policy == DownloadCollisionPolicy::Replace {
-                replace_download_file(source, destination)
-            } else {
-                rename_without_replace(source, destination)
-            }
+            account
+                .commit(|| auth.publish(|| Ok(move_verified_file(source, destination, policy))))
+                .map_err(io::Error::other)?
         },
     )
 }

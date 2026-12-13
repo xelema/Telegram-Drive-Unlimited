@@ -2,7 +2,7 @@
 // The channel's ledger survives the application exiting after a lost acknowledgement.
 use super::{retry_upload_fixture, Backend, Fixture};
 use grammers_tl_types::{self as tl, Deserializable, Identifiable, Serializable};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -173,7 +173,35 @@ fn channel(listener: TcpListener) -> Vec<(String, i64, i32)> {
                 pts: 1,
                 pts_count: 1,
                 date: 1,
-                media: None,
+                media: (attempt == 5).then(|| {
+                    tl::types::MessageMediaDocument {
+                        nopremium: false,
+                        spoiler: false,
+                        video: false,
+                        round: false,
+                        voice: false,
+                        document: Some(
+                            tl::types::Document {
+                                id: 9902,
+                                access_hash: 1,
+                                file_reference: vec![],
+                                date: 1,
+                                mime_type: "application/octet-stream".into(),
+                                size: 800,
+                                thumbs: None,
+                                video_thumbs: None,
+                                dc_id: 2,
+                                attributes: vec![],
+                            }
+                            .into(),
+                        ),
+                        alt_documents: None,
+                        video_cover: None,
+                        video_timestamp: None,
+                        ttl_seconds: None,
+                    }
+                    .into()
+                }),
                 entities: None,
                 ttl_period: None,
             }
@@ -249,7 +277,12 @@ pub(super) fn verify_reconnect_publication() {
     assert_eq!(app.ok(claim()), json!(["second"]));
     let mut second = publish("second");
     second["protected"] = json!(true);
-    assert_eq!(app.ok(second)["messageId"], 702);
+    let protected = app.ok(second);
+    assert_eq!(protected["messageId"], 702);
+    assert_eq!(
+        protected["publicationProof"],
+        json!({"messageId":702,"documentId":9902,"storedSize":800})
+    );
     for (id, expected) in [
         ("same", 703),
         ("early", 704),
@@ -309,7 +342,6 @@ pub(super) fn verify_reconnect_publication() {
     assert_eq!(history[2].0, "same.mp4");
     assert_ne!(history[0].1, history[1].1);
     verify_scheduled_restart();
-    verify_interrupted_finalization();
 }
 
 fn verify_scheduled_restart() {
@@ -395,7 +427,130 @@ fn verify_scheduled_restart() {
     app.stop();
 }
 
-fn verify_interrupted_finalization() {
+pub(super) fn verify_interrupted_finalization() {
+    let fixture = Fixture::new();
+    fixture.write("charged-upload.bin", [0x55; 4096]);
+    let today = jiff::Zoned::now().date();
+    let monday = today
+        .checked_sub(jiff::Span::new().days(i64::from(today.weekday().to_monday_zero_offset())))
+        .unwrap();
+    fixture.write(
+        "bandwidth.json",
+        json!({"date":monday.to_string(),"up_bytes":27,"down_bytes":19,"limit_bytes":10000,"period":"weekly"}).to_string(),
+    );
+    let peer = grammers_session::types::PeerId::channel(91).bot_api_dialog_id();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    let mut job = retry_upload_fixture("charged-upload", "101", "paused");
+    job["publicationRandomId"] = json!(45);
+    job["scheduledPost"] = json!({"peer":peer, "scheduledId":77, "cursor":{"pts":100,"qts":1,"date":10}, "posted":null});
+    app.ok(json!({"command":"save_transfer","job":job}));
+    let first = app.ok(json!({"command":"fixture_finish_upload","failCheckpoint":true}));
+    assert!(first["error"]
+        .as_str()
+        .unwrap()
+        .contains("checkpoint write failed"));
+    assert_eq!(first["replay"], Value::Null);
+    assert_eq!(first["sourceExists"], false);
+    assert_eq!(first["bytesCharged"], 4123);
+    assert_eq!(first["stats"]["down_bytes"], 19);
+    assert!(first["stats"].get("publication_charges").is_none());
+    let on_disk: Value = serde_json::from_slice(&fixture.read("bandwidth.json")).unwrap();
+    assert_eq!(on_disk["publication_charges"]["101:45:0"], 4096);
+    assert_eq!(first["leafCalls"], 1);
+    assert_eq!(first["post"]["resourcesFinalized"], Value::Null);
+    app.stop();
+
+    fixture.write("charged-upload.bin", [0x55; 4096]);
+    let mut app = Backend::start(&fixture.0);
+    let replay = app.ok(json!({"command":"fixture_finish_upload","reservationBytes":0}));
+    assert_eq!(replay["result"], "801");
+    assert_eq!(replay["replay"], false);
+    assert_eq!(
+        replay["leafCalls"], 1,
+        "an uncheckpointed accepted upload must replay its leaf using the same publication ID"
+    );
+    assert_eq!(replay["bytesCharged"], 4123);
+    assert_eq!(replay["stats"]["down_bytes"], 19);
+    app.stop();
+
+    let next_monday = monday.checked_add(jiff::Span::new().days(7)).unwrap();
+    let mut app = Backend::start(&fixture.0);
+    let receipt_only =
+        app.ok(json!({"command":"fixture_finish_upload","accountingDate":next_monday.to_string()}));
+    assert_eq!(receipt_only["result"], "801");
+    assert_eq!(receipt_only["replay"], true);
+    assert_eq!(receipt_only["leafCalls"], 0);
+    assert_eq!(receipt_only["bytesCharged"], 0);
+    assert_eq!(receipt_only["stats"]["down_bytes"], 0);
+    app.stop();
+    let persisted: Value = serde_json::from_slice(&fixture.read("bandwidth.json")).unwrap();
+    assert_eq!(persisted["date"], next_monday.to_string());
+    assert!(persisted.get("publication_charges").is_none());
+}
+
+#[test]
+fn accounting_receipts_are_private_and_two_accounts_can_use_the_same_publication_id() {
+    let fixture = Fixture::new();
+    let peer = grammers_session::types::PeerId::channel(91).bot_api_dialog_id();
+    let mut observations = Vec::new();
+    for owner in [101, 202] {
+        fixture.write("charged-upload.bin", [0x55; 4096]);
+        let mut app = Backend::start(&fixture.0);
+        app.ok(json!({"command":"seed_account","owner":owner}));
+        let mut job = retry_upload_fixture("charged-upload", &owner.to_string(), "paused");
+        job["publicationRandomId"] = json!(45);
+        job["scheduledPost"] = json!({"peer":peer,"scheduledId":77,"cursor":{"pts":100,"qts":1,"date":10},"posted":null});
+        app.ok(json!({"command":"save_transfer","job":job}));
+        let finished = app.ok(json!({"command":"fixture_finish_upload","failCheckpoint":true}));
+        assert_eq!(finished["leafCalls"], 1);
+        observations.push(finished);
+        app.stop();
+    }
+    assert_eq!(observations[0]["bytesCharged"], 4096);
+    assert_eq!(observations[1]["bytesCharged"], 8192);
+    assert!(observations
+        .iter()
+        .all(|row| row["stats"].get("publication_charges").is_none()));
+}
+
+#[test]
+fn previous_weeks_charge_survives_restart_until_the_queue_durably_finalizes() {
+    let fixture = Fixture::new();
+    let peer = grammers_session::types::PeerId::channel(91).bot_api_dialog_id();
+    let today = jiff::Zoned::now().date();
+    let next_monday = today
+        .checked_add(jiff::Span::new().days(7 - i64::from(today.weekday().to_monday_zero_offset())))
+        .unwrap();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    let mut job = retry_upload_fixture("charged-upload", "101", "paused");
+    job["publicationRandomId"] = json!(45);
+    job["scheduledPost"] =
+        json!({"peer":peer,"scheduledId":77,"cursor":{"pts":100,"qts":1,"date":10},"posted":null});
+    app.ok(json!({"command":"save_transfer","job":job}));
+    fixture.write("charged-upload.bin", [0x33; 4096]);
+    let first = app.ok(json!({"command":"fixture_finish_upload","failCheckpoint":true}));
+    assert_eq!(first["bytesCharged"], 4096);
+    app.stop();
+    fixture.write("charged-upload.bin", [0x33; 4096]);
+    let mut restart = Backend::start(&fixture.0);
+    let replay = restart
+        .ok(json!({"command":"fixture_finish_upload","accountingDate":next_monday.to_string()}));
+    assert_eq!(replay["result"], "801");
+    assert_eq!(
+        replay["bytesCharged"], 0,
+        "previous week's confirmed charge must not consume the new allowance"
+    );
+    let durable: Value = serde_json::from_slice(&fixture.read("bandwidth.json")).unwrap();
+    assert!(
+        durable.get("publication_charges").is_none(),
+        "finalized upload should release its persisted receipt"
+    );
+}
+
+#[test]
+fn lost_final_reply_after_checkpoint_skips_the_already_removed_source() {
     let fixture = Fixture::new();
     fixture.write("charged-upload.bin", [0x55; 4096]);
     let peer = grammers_session::types::PeerId::channel(91).bot_api_dialog_id();
@@ -423,4 +578,155 @@ fn verify_interrupted_finalization() {
     );
     assert_eq!(replay["bytesCharged"], 4096);
     app.stop();
+}
+
+#[test]
+fn failed_receipt_cleanup_recovers_after_restart_without_a_second_charge() {
+    let fixture = Fixture::new();
+    fixture.write("charged-upload.bin", [0x33; 4096]);
+    let peer = grammers_session::types::PeerId::channel(91).bot_api_dialog_id();
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    let mut job = retry_upload_fixture("charged-upload", "101", "paused");
+    job["publicationRandomId"] = json!(45);
+    job["scheduledPost"] =
+        json!({"peer":peer,"scheduledId":77,"cursor":{"pts":100,"qts":1,"date":10},"posted":null});
+    app.ok(json!({"command":"save_transfer","job":job}));
+    writeln!(
+        app.input,
+        "{}",
+        json!({"command":"fixture_finish_upload","failReceiptCleanup":true})
+    )
+    .unwrap();
+    app.input.flush().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while app.child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture did not reach the cleanup write"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(app.child.wait().unwrap().code(), Some(87));
+    drop(app);
+    let saved = fixture.0.join("bandwidth.preserved");
+    let charged: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(charged["publication_charges"]["101:45:0"], 4096);
+    std::fs::remove_dir(fixture.0.join("bandwidth.json")).unwrap();
+    std::fs::rename(saved, fixture.0.join("bandwidth.json")).unwrap();
+    let mut restart = Backend::start(&fixture.0);
+    let reply = restart.ok(json!({"command":"fixture_finish_upload"}));
+    assert_eq!(reply["leafCalls"], 0);
+    assert_eq!(reply["bytesCharged"], 4096);
+    let persisted: Value = serde_json::from_slice(&fixture.read("bandwidth.json")).unwrap();
+    assert!(persisted.get("publication_charges").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_content_copy_finishes_with_a_receipt_and_zero_transferred_bytes() {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write("original.bin", b"queued copy test");
+    fixture.write("renamed.bin", b"queued copy test");
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let first=app.ok(json!({"command":"integration_content_upload","action":"upload","owner":"101","name":"original.bin","mode":"off"}));
+    let copy=app.ok(json!({"command":"integration_content_upload","action":"upload","owner":"101","name":"renamed.bin","mode":"instant_copy","queue":true}));
+    assert_eq!(copy["sent"], 0, "{copy}");
+    assert_eq!(copy["copies"], 1);
+    assert_ne!(copy["id"], first["id"]);
+    assert_eq!(copy["job"]["status"], "completed");
+    assert_eq!(copy["job"]["transferredBytes"], 0);
+    assert_eq!(copy["job"]["totalBytes"], 16);
+    assert!(copy["job"]["copyIntent"].is_null());
+    app.stop();
+}
+
+#[cfg(unix)]
+fn restart_copy(interrupt: &str, delete_source: bool) {
+    let fixture = Fixture::new();
+    fixture.write(".integration-home", b"");
+    fixture.write(".fixture-profile-id", uuid::Uuid::new_v4().to_string());
+    for name in ["first.bin", "second.bin", "renamed.bin"] {
+        fixture.write(name, b"recover this copy");
+    }
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"seed_account","owner":101}));
+    app.ok(json!({"command":"integration_prepare"}));
+    let upload = |name: &str| json!({"command":"integration_content_upload","action":"upload","owner":"101","name":name,"mode":"off"});
+    assert_eq!(app.ok(upload("first.bin"))["id"], "1");
+    assert_eq!(app.ok(upload("second.bin"))["id"], "2");
+    let mut copy = upload("renamed.bin");
+    copy["queue"] = json!(true);
+    copy["mode"] = json!("instant_copy");
+    copy["interrupt"] = json!(interrupt);
+    let interrupted = app.ok(copy.clone());
+    assert_ne!(interrupted["job"]["status"], "completed");
+    assert_eq!(interrupted["sent"], 0);
+    assert_eq!(interrupted["copies"], 1);
+    assert_eq!(interrupted["job"]["copyIntent"]["message"], 1);
+    let posted = interrupt == "caption";
+    assert_eq!(
+        interrupted["job"]["copyIntent"]["posted"],
+        if posted { json!(3) } else { Value::Null }
+    );
+    let publication = &interrupted["job"]["publicationRandomId"];
+    assert!(publication.as_i64().is_some());
+    app.stop();
+
+    let mut app = Backend::start(&fixture.0);
+    app.ok(json!({"command":"integration_prepare"}));
+    if delete_source {
+        // A second identical document would now be the first discovery hit.
+        app.ok(json!({"command":"integration_content_upload","action":"replace","owner":"101","id":1,"deleted":true}));
+    }
+    if posted || !delete_source {
+        std::fs::remove_file(fixture.path("renamed.bin")).unwrap();
+    }
+    copy["interrupt"] = Value::Null;
+    copy["retry"] = json!(true);
+    let retry = app.ok(copy);
+    assert_eq!(&retry["job"]["publicationRandomId"], publication);
+    assert_eq!(retry["copies"], 0);
+    assert_eq!(retry["sent"], 0);
+    if !posted && delete_source {
+        // Without a posted ID or the live source, the receipt cannot safely
+        // be recovered. Keep the intent and never use the second document.
+        assert_ne!(retry["job"]["status"], "completed");
+        assert_eq!(retry["job"]["copyIntent"], interrupted["job"]["copyIntent"]);
+        assert_eq!(retry["forwards"], json!([]));
+    } else {
+        assert_eq!(retry["job"]["status"], "completed", "{retry}");
+        assert_eq!(retry["id"], "3");
+        assert_eq!(retry["job"]["transferredBytes"], 0);
+        assert!(retry["job"]["copyIntent"].is_null());
+        assert_eq!(
+            retry["forwards"],
+            if posted { json!([]) } else { json!([1]) }
+        );
+        let rows: Value = serde_json::from_slice(&fixture.read("fixture-remote-101.json")).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+        assert_eq!(rows[2]["caption"], "renamed.bin");
+    }
+    app.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_content_copy_recovers_posted_receipt_after_source_disappears() {
+    restart_copy("caption", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_content_copy_replays_lost_reply_under_original_identity() {
+    restart_copy("lost_reply", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_content_copy_refuses_ambiguous_replacement() {
+    restart_copy("lost_reply", true);
 }

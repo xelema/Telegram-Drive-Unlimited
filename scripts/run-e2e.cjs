@@ -10,11 +10,17 @@ const nativeSuite = process.platform === 'linux' && !process.env.DISPLAY
 const suites = [
   [process.execPath, ['scripts/check-test-policy.cjs']],
   [process.execPath, ['scripts/check-app-security.cjs']],
-  [process.execPath, ['scripts/check-android-publication.cjs']],
+  [process.execPath, ['scripts/check-android-publication.cjs', '--strict']],
   [process.execPath, ['scripts/e2e/assurance.e2e.cjs']],
+  [process.execPath, ['--test', 'scripts/e2e/release-authorization.e2e.cjs']],
+  [process.execPath, ['--test', 'scripts/e2e/multipart-recovery.e2e.cjs']],
+  [process.execPath, ['--test', 'scripts/e2e/public-downloads.e2e.cjs']],
+  [process.execPath, ['--test', 'scripts/e2e/backup.e2e.cjs']],
+  [process.execPath, ['--test', 'scripts/e2e/publication-history.e2e.cjs', 'scripts/e2e/desktop-packages.e2e.cjs']],
   [process.execPath, ['scripts/e2e/packaged-startup.e2e.cjs']],
   [npm, ['run', 'test:e2e', '--prefix', 'app']],
   [npm, ['run', 'test:e2e', '--prefix', 'supporter-service']],
+  ['cargo', ['test', '--locked', '--manifest-path', 'cli/Cargo.toml', '--test', 'cli_e2e']],
   nativeSuite,
   // Worker and application together: needs both suites' toolchains.
   [process.execPath, ['--test', 'scripts/e2e/supporter-token.e2e.mjs']],

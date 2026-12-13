@@ -1,9 +1,8 @@
 use jiff::{civil::Date, Span};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 use tauri::Manager;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -17,6 +16,10 @@ pub struct BandwidthStats {
     pub limit_bytes: u64,
     #[serde(default = "weekly_period_name")]
     pub period: String,
+    /// Upload charges keyed by account, stable queued publication and reservation order.
+    /// This lets a replay reuse its original weekly charge after process loss.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    publication_charges: BTreeMap<String, u64>,
 }
 
 const WEEKLY_LIMIT_BYTES: u64 = 250 * 1024 * 1024 * 1024;
@@ -41,6 +44,7 @@ impl Default for BandwidthStats {
             down_bytes: 0,
             limit_bytes: WEEKLY_LIMIT_BYTES,
             period: weekly_period_name(),
+            publication_charges: BTreeMap::new(),
         }
     }
 }
@@ -61,7 +65,10 @@ enum ReservationDirection {
 }
 struct Hold {
     bytes: u64,
+    reserved_bytes: u64,
     direction: ReservationDirection,
+    publication_key: Option<String>,
+    already_charged: bool,
 }
 struct Accounting {
     stats: BandwidthStats,
@@ -80,7 +87,11 @@ impl BandwidthReservation {
         self.manager.resize(self.id, bytes)
     }
     pub fn upload(manager: std::sync::Arc<BandwidthManager>, bytes: u64) -> Result<Self, String> {
-        let id = manager.reserve(ReservationDirection::Upload, bytes)?;
+        let id = manager.reserve(
+            ReservationDirection::Upload,
+            bytes,
+            crate::upload_publication::next_accounting_key(),
+        )?;
         Ok(Self {
             manager,
             id,
@@ -88,7 +99,7 @@ impl BandwidthReservation {
         })
     }
     pub fn download(manager: std::sync::Arc<BandwidthManager>, bytes: u64) -> Result<Self, String> {
-        let id = manager.reserve(ReservationDirection::Download, bytes)?;
+        let id = manager.reserve(ReservationDirection::Download, bytes, None)?;
         Ok(Self {
             manager,
             id,
@@ -182,7 +193,10 @@ impl BandwidthManager {
         let today = self.today();
         let monday = week_start_for(today);
         let canonical = monday.to_string();
-        let previous = state.stats.clone();
+        let limit_bytes = self.limit.load(std::sync::atomic::Ordering::SeqCst);
+        let window_changed = state.stats.date != canonical
+            || state.stats.period != "weekly"
+            || state.stats.limit_bytes != limit_bytes;
         let date = crate::app_time::parse_date(&state.stats.date)
             .map_err(|error| format!("Invalid bandwidth accounting date: {error}"))?;
         if week_start_for(date) > monday {
@@ -191,14 +205,13 @@ impl BandwidthManager {
         if date < monday {
             state.stats.up_bytes = 0;
             state.stats.down_bytes = 0;
+            // A queued publication can replay after this weekly window ends.
+            // Its receipt belongs to the durable transfer and outlives the counter reset.
         }
         state.stats.date = canonical;
         state.stats.period = weekly_period_name();
-        state.stats.limit_bytes = self.limit.load(std::sync::atomic::Ordering::SeqCst);
-        if previous.date != state.stats.date
-            || previous.period != state.stats.period
-            || previous.limit_bytes != state.stats.limit_bytes
-        {
+        state.stats.limit_bytes = limit_bytes;
+        if window_changed {
             self.persist(state)?;
         }
         if state.persistence_error.is_some() {
@@ -206,6 +219,36 @@ impl BandwidthManager {
         }
         Ok(())
     }
+    pub(crate) fn retain_upload_receipts(&self, keep: impl Fn(&str) -> bool) {
+        let update = || -> Result<(), String> {
+            let mut state = self
+                .accounting
+                .lock()
+                .map_err(|_| "Bandwidth accounting unavailable")?;
+            if state.load_error.is_none() && state.stats.publication_charges.is_empty() {
+                return Ok(());
+            }
+            self.prepare(&mut state)?;
+            let before = state.stats.publication_charges.len();
+            state.stats.publication_charges.retain(|key, _| {
+                key.rsplit_once(':')
+                    .is_some_and(|(publication, _)| keep(publication))
+            });
+            if state.stats.publication_charges.len() != before {
+                self.persist(&mut state)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = update() {
+            log::warn!("Could not remove finalized bandwidth receipts: {error}");
+        }
+    }
+
+    pub(crate) fn finalized_upload(&self, owner: &str, id: std::num::NonZeroI64) {
+        let finished = format!("{owner}:{id}");
+        self.retain_upload_receipts(|publication| publication != finished);
+    }
+
     fn persist(&self, state: &mut Accounting) -> Result<(), String> {
         match persist_stats_atomically(&self.file_path, &state.stats) {
             Ok(()) => {
@@ -230,13 +273,18 @@ impl BandwidthManager {
                     .ok_or("Bandwidth accounting overflowed")?,
                 |total, hold| {
                     total
-                        .checked_add(hold.bytes)
+                        .checked_add(hold.reserved_bytes)
                         .ok_or("Bandwidth accounting overflowed")
                 },
             )
             .map_err(str::to_string)
     }
-    fn reserve(&self, direction: ReservationDirection, bytes: u64) -> Result<u64, String> {
+    fn reserve(
+        &self,
+        direction: ReservationDirection,
+        bytes: u64,
+        publication_key: Option<String>,
+    ) -> Result<u64, String> {
         let mut state = self
             .accounting
             .lock()
@@ -246,6 +294,19 @@ impl BandwidthManager {
         // tracked and displayed, but no transfer is ever refused for reaching
         // the weekly figure. Upstream's admission architecture is kept; only
         // its quota refusal is dropped, so the accounting stays exact.
+        let committed_bytes = publication_key
+            .as_ref()
+            .and_then(|key| state.stats.publication_charges.get(key))
+            .copied();
+        if committed_bytes.is_some_and(|charged| bytes != 0 && charged != bytes) {
+            return Err("A retried upload changed size after its publication was charged".into());
+        }
+        let already_charged = committed_bytes.is_some();
+        let reservation_bytes = committed_bytes.unwrap_or(bytes);
+        let reserved_bytes = if already_charged { 0 } else { bytes };
+        let _total = Self::used(&state)?
+            .checked_add(reserved_bytes)
+            .ok_or("Bandwidth accounting overflowed")?;
         if state.holds.len() >= 512 {
             return Err("Too many bandwidth reservations".into());
         }
@@ -256,7 +317,16 @@ impl BandwidthManager {
         // Verify durable accounting is writable before any content is transferred.
         self.persist(&mut state)?;
         state.next_id = id;
-        state.holds.insert(id, Hold { bytes, direction });
+        state.holds.insert(
+            id,
+            Hold {
+                bytes: reservation_bytes,
+                reserved_bytes,
+                direction,
+                publication_key,
+                already_charged,
+            },
+        );
         Ok(id)
     }
     fn release(&self, id: u64) {
@@ -274,21 +344,35 @@ impl BandwidthManager {
         let old = state
             .holds
             .get(&id)
-            .ok_or("Bandwidth reservation expired")?
-            .bytes;
+            .ok_or("Bandwidth reservation expired")?;
+        let already_charged = old.already_charged;
+        let old_reserved = old.reserved_bytes;
+        let key = old.publication_key.clone();
+        if let Some(charged) = key
+            .as_ref()
+            .and_then(|key| state.stats.publication_charges.get(key))
+        {
+            if *charged != bytes {
+                return Err(
+                    "A retried upload changed size after its publication was charged".into(),
+                );
+            }
+        }
+        let reserved_bytes = if already_charged { 0 } else { bytes };
         // Fork policy (see CHANGELOG 3.9.9): a growing reservation is recorded,
         // never refused. The arithmetic still runs so an inconsistent
         // accounting state is reported instead of silently corrupted.
-        let _used = Self::used(&state)?
-            .checked_sub(old)
-            .and_then(|used| used.checked_add(bytes))
+        let _total = Self::used(&state)?
+            .checked_sub(old_reserved)
+            .and_then(|used| used.checked_add(reserved_bytes))
             .ok_or("Bandwidth accounting overflowed")?;
         self.persist(&mut state)?;
-        state
+        let hold = state
             .holds
             .get_mut(&id)
-            .ok_or("Bandwidth reservation expired")?
-            .bytes = bytes;
+            .ok_or("Bandwidth reservation expired")?;
+        hold.bytes = bytes;
+        hold.reserved_bytes = reserved_bytes;
         Ok(())
     }
     pub fn set_limit(&self, bytes: u64) -> Result<BandwidthStats, String> {
@@ -331,6 +415,9 @@ impl BandwidthManager {
             .holds
             .remove(&id)
             .ok_or("Bandwidth reservation expired")?;
+        if hold.already_charged {
+            return Ok(());
+        }
         let used = match hold.direction {
             ReservationDirection::Upload => &mut state.stats.up_bytes,
             ReservationDirection::Download => &mut state.stats.down_bytes,
@@ -338,6 +425,9 @@ impl BandwidthManager {
         *used = used
             .checked_add(hold.bytes)
             .ok_or("Bandwidth accounting overflowed")?;
+        if let Some(key) = hold.publication_key {
+            state.stats.publication_charges.insert(key, hold.bytes);
+        }
         self.persist(&mut state)
     }
     pub fn check_and_reset(&self) {
@@ -362,14 +452,21 @@ impl BandwidthManager {
         Self::display_stats(&state)
     }
     fn display_stats(state: &Accounting) -> BandwidthStats {
-        let mut stats = state.stats.clone();
+        let mut stats = BandwidthStats {
+            date: state.stats.date.clone(),
+            up_bytes: state.stats.up_bytes,
+            down_bytes: state.stats.down_bytes,
+            limit_bytes: state.stats.limit_bytes,
+            period: state.stats.period.clone(),
+            publication_charges: BTreeMap::new(),
+        };
         for hold in state.holds.values() {
             match hold.direction {
                 ReservationDirection::Upload => {
-                    stats.up_bytes = stats.up_bytes.saturating_add(hold.bytes)
+                    stats.up_bytes = stats.up_bytes.saturating_add(hold.reserved_bytes)
                 }
                 ReservationDirection::Download => {
-                    stats.down_bytes = stats.down_bytes.saturating_add(hold.bytes)
+                    stats.down_bytes = stats.down_bytes.saturating_add(hold.reserved_bytes)
                 }
             }
         }
@@ -382,65 +479,6 @@ fn persist_stats_atomically(path: &Path, stats: &BandwidthStats) -> Result<(), S
         .parent()
         .ok_or_else(|| "Bandwidth data path has no parent".to_string())?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let temporary = parent.join(format!(".bandwidth.{}.tmp", uuid::Uuid::new_v4()));
     let bytes = serde_json::to_vec_pretty(stats).map_err(|error| error.to_string())?;
-    let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        file.write_all(&bytes).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        drop(file);
-        atomic_replace(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(not(target_os = "windows"))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
-    fs::rename(source, destination).map_err(|error| error.to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-    if !destination.exists() {
-        return fs::rename(source, destination).map_err(|error| error.to_string());
-    }
-    let destination: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let source: Vec<u16> = source
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let replaced = unsafe {
-        ReplaceFileW(
-            destination.as_ptr(),
-            source.as_ptr(),
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if replaced == 0 {
-        Err(std::io::Error::last_os_error().to_string())
-    } else {
-        Ok(())
-    }
+    crate::atomic_fs::write_private_atomic(path, &bytes).map_err(|error| error.to_string())
 }

@@ -1,15 +1,20 @@
+import { useModalFocus } from '../../../hooks/useModalFocus';
+import { sanitizeDisplayName } from '../../../utils/displayName';
 import {useTranslation} from 'react-i18next';
-import { useEffect, useState, useRef, useCallback } from 'react';
+import { lazy, Suspense, type RefObject, useEffect, useState, useRef, useCallback } from 'react';
 import { X, ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react';
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TelegramFile } from '../../../types';
 import { isVideoFile, isAudioFile } from '../../../utils';
-import { AdaptiveMediaPlayer } from './AdaptiveMediaPlayer';
 import { shouldHandleMediaShortcut } from '../../../services/mediaKeyboard';
-import { useDesktopPlayback } from '../../../hooks/useDesktopPlayback';
+import { type DesktopPlayback, useDesktopPlayback } from '../../../hooks/useDesktopPlayback';
 import { PlaybackControls } from '../playback/PlaybackControls';
 import i18n from '../../../i18n';
+
+const AdaptiveMediaPlayer = lazy(() => import('./AdaptiveMediaPlayer').then(module => ({
+    default: module.AdaptiveMediaPlayer,
+})));
 
 interface StreamInfo {
     token: string;
@@ -36,9 +41,12 @@ function isMp4Video(name: string): boolean {
     return name.toLowerCase().endsWith('.mp4');
 }
 
-export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, totalItems, activeFolderId, ownerId, restart, onPlayFile, localPath }: MediaPlayerProps) {
+export function MediaPlayer(props: MediaPlayerProps) {
+    const { file, activeFolderId, ownerId, restart, onPlayFile, localPath } = props;
     useTranslation();
     const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
+    const [streamFailed, setStreamFailed] = useState(false);
+    const [attempt, setAttempt] = useState(0);
     const containerRef = useRef<HTMLDivElement>(null);
     const [isFullscreen, setIsFullscreen] = useState(false);
     const sourceFolder = file.folder_id === undefined ? activeFolderId : file.folder_id;
@@ -87,12 +95,22 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
     useEffect(() => {
         let cancelled = false;
         setStreamInfo(null);
+        setStreamFailed(false);
         if (localPath) return;
-        invoke<StreamInfo>('cmd_get_stream_info').then(info => {
-            if (!cancelled) setStreamInfo(info);
-        }).catch(() => {});
+        // Skip a mount that was already revoked or replaced in this commit.
+        queueMicrotask(async () => {
+            if (cancelled) return;
+            try {
+                const info = await invoke<StreamInfo>('cmd_get_stream_info');
+                if (cancelled) return;
+                if (info?.base_url && info.token) setStreamInfo(info);
+                else setStreamFailed(true);
+            } catch {
+                if (!cancelled) setStreamFailed(true);
+            }
+        });
         return () => { cancelled = true; };
-    }, [localPath]);
+    }, [localPath, attempt, file.id, sourceFolder, ownerId]);
 
     const folderIdParam = sourceFolder !== null ? sourceFolder.toString() : 'home';
     const streamCredential = streamInfo?.operation_token
@@ -102,14 +120,62 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
         ? `${streamInfo.base_url}/stream/${folderIdParam}/${file.id}?token=${encodeURIComponent(streamInfo.token)}${streamCredential}`
         : null;
 
+    // Only remote MP4s need the adaptive player and MP4 parser. While they
+    // load, keep navigation available without starting a second stream.
+    // TDMP1 range reads are verified by the stream server. Single-document
+    // transcode and remux endpoints deliberately refuse manifest IDs.
+    const adaptiveUrl = !file.is_multipart && !localPath && isMp4Video(file.name) ? streamUrl : null;
+    const nativePlayer = (
+        <NativeMediaPlayer
+            {...props}
+            streamUrl={adaptiveUrl ? null : streamUrl}
+            streamFailed={streamFailed}
+            retry={() => setAttempt(previous => previous + 1)}
+            playback={playback}
+            containerRef={containerRef}
+            isFullscreen={isFullscreen}
+            toggleFullscreen={toggleFullscreen}
+        />
+    );
+    if (!adaptiveUrl) return nativePlayer;
+    return (
+        <Suspense fallback={nativePlayer}>
+            <AdaptiveMediaPlayer
+                file={file}
+                streamUrl={adaptiveUrl}
+                activeFolderId={sourceFolder}
+                onClose={props.onClose}
+                onNext={props.onNext}
+                onPrev={props.onPrev}
+                currentIndex={props.currentIndex}
+                totalItems={props.totalItems}
+                playback={playback}
+            />
+        </Suspense>
+    );
+}
+
+interface NativeMediaPlayerProps extends MediaPlayerProps {
+    streamUrl: string | null;
+    streamFailed: boolean;
+    retry: () => void;
+    playback: DesktopPlayback;
+    containerRef: RefObject<HTMLDivElement | null>;
+    isFullscreen: boolean;
+    toggleFullscreen: () => Promise<void>;
+}
+
+function NativeMediaPlayer({
+    file, onClose, onNext, onPrev, currentIndex, totalItems, localPath,
+    streamUrl, streamFailed, retry, playback, containerRef, isFullscreen, toggleFullscreen,
+}: NativeMediaPlayerProps) {
+    const closeRef = useRef<HTMLButtonElement>(null);
+    useModalFocus(containerRef, () => isFullscreen || document.fullscreenElement ? toggleFullscreen() : onClose());
     const isVideo = isVideoFile(file.name);
     const isAudio = isAudioFile(file.name);
-    const isMp4 = isMp4Video(file.name);
 
+    // This listener unmounts when the adaptive player takes over.
     useEffect(() => {
-        // The adaptive child owns its own controls. Keeping this listener alive
-        // while it is mounted toggles playback twice for a single keypress.
-        if (isMp4 && streamUrl && !localPath) return;
         const handleKeyDown = (e: KeyboardEvent) => {
             if (!shouldHandleMediaShortcut(e)) return;
 
@@ -125,11 +191,6 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                 e.preventDefault();
                 onPrev?.();
                 return;
-            }
-
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                onClose();
             }
 
             if (key === 'f') {
@@ -156,28 +217,11 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [isMp4, streamUrl, localPath, onClose, onNext, onPrev, toggleFullscreen]);
-
-    // MP4 files: use adaptive streaming with quality controls + throttling
-    if (isMp4 && streamUrl && !localPath) {
-        return (
-            <AdaptiveMediaPlayer
-                file={file}
-                streamUrl={streamUrl}
-                activeFolderId={sourceFolder}
-                onClose={onClose}
-                onNext={onNext}
-                onPrev={onPrev}
-                currentIndex={currentIndex}
-                totalItems={totalItems}
-                playback={playback}
-            />
-        );
-    }
+    }, [containerRef, onNext, onPrev, toggleFullscreen]);
 
     return (
         <div className={`viewer-overlay fixed inset-0 z-[200] animate-in fade-in duration-150 ${isFullscreen ? 'p-0' : 'flex items-center justify-center p-4'}`} onClick={onClose}>
-            <div ref={containerRef} className={`relative ${isFullscreen ? 'w-full h-full' : 'media-viewer-shell w-full max-w-6xl flex flex-col items-center'}`} onClick={e => e.stopPropagation()}>
+            <div ref={containerRef} role="dialog" aria-modal="true" aria-label={sanitizeDisplayName(file.name)} tabIndex={-1} className={`relative ${isFullscreen ? 'w-full h-full' : 'media-viewer-shell w-full max-w-6xl flex flex-col items-center'}`} onClick={e => e.stopPropagation()}>
                 <div className={`viewer-toolbar z-30 ${isFullscreen ? 'absolute end-4 top-4' : 'relative mb-2 self-end shrink-0'}`}>
                     <button
                         onClick={toggleFullscreen}
@@ -188,6 +232,8 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                         {isFullscreen ? <Minimize2 className="w-5 h-5" /> : <Maximize2 className="w-5 h-5" />}
                     </button>
                     <button
+                        ref={closeRef}
+                        data-modal-autofocus
                         onClick={onClose}
                         className="viewer-control"
                         title={i18n.t('viewer.close_shortcut')}
@@ -215,7 +261,15 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                 </button>
 
                 <div className={`flex items-center justify-center overflow-hidden bg-black ${isFullscreen ? 'h-full w-full rounded-none shadow-none' : 'viewer-panel media-viewer-stage aspect-video w-full'}`}>
-                    {!streamUrl ? (
+                    {streamFailed ? (
+                        <div className="flex flex-col items-center gap-4 text-white">
+                            <p role="alert">{i18n.t('viewer.stream_failed')}</p>
+                            <button type="button" className="quiet-control" onClick={() => {
+                                closeRef.current?.focus();
+                                retry();
+                            }}>{i18n.t('common.retry')}</button>
+                        </div>
+                    ) : !streamUrl ? (
                         <div className="flex flex-col items-center gap-4 text-white">
                             <div className="w-10 h-10 border-4 border-telegram-primary border-t-transparent rounded-full animate-spin"></div>
                             <p>{i18n.t('viewer.preparing_stream')}</p>
@@ -242,7 +296,7 @@ export function MediaPlayer({ file, onClose, onNext, onPrev, currentIndex, total
                 </div>
 
                 {!isFullscreen && <div className="media-viewer-file-info w-full text-start">
-                    <h3 className="truncate text-ui font-medium text-white" title={file.name}>{file.name}</h3>
+                    <h3 className="truncate text-ui font-medium text-white" title={sanitizeDisplayName(file.name)}><bdi dir="auto">{sanitizeDisplayName(file.name)}</bdi></h3>
                     <p className="text-metadata text-white/45">
                         {i18n.t(localPath ? 'playback.offline_source' : 'playback.remote_source')}
                         {typeof currentIndex === 'number' && typeof totalItems === 'number' && totalItems > 0 && (

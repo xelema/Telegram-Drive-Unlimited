@@ -17,9 +17,6 @@ ignore = [
   { id = "RUSTSEC-2024-0429", reason = "Transitive Linux GTK stack; the affected VariantStrIter API is not used by Telegram Drive and a compatible Tauri replacement is not available." },
   { id = "RUSTSEC-2026-0258", reason = "Actix 4 selects the older h2 line; Telegram Drive's local servers do not expose an upstream HTTP/2 service and dependency upgrades are monitored." },
   { id = "RUSTSEC-2026-0253", reason = "Transitive dav-server cache uses non-panicking key types and does not wrap key destruction in catch_unwind; major upgrade is tracked separately." },
-  { id = "RUSTSEC-2026-0194", reason = "Transitive Tauri plist and wayland-scanner parsers receive repository-controlled application metadata and bundled protocol files, not uploaded or remote XML." },
-  { id = "RUSTSEC-2026-0195", reason = "Transitive Tauri plist and wayland-scanner parsers receive repository-controlled application metadata and bundled protocol files, not uploaded or remote XML." },
-  { id = "RUSTSEC-2026-0624", reason = "Telegram Drive extracts 7z entries itself under a sanitised file name and never calls the decompress helpers that join entry names to a destination. The fixed 0.21 line needs Rust 1.93 and is an incompatible API migration." },
 ]
 
 [licenses]

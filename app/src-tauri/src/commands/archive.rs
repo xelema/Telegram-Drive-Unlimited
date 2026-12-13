@@ -1,4 +1,4 @@
-use crate::commands::utils::resolve_peer;
+use crate::commands::utils::preview_message;
 use crate::commands::TelegramState;
 use crate::vpn_optimizer::NetworkConfig;
 use crate::workspace::AccountGuard;
@@ -11,11 +11,11 @@ use tauri::{Manager, State};
 use tokio::io::AsyncWriteExt;
 
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
-const MAX_ARCHIVE_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = crate::crypto::policy::TELEGRAM_MAX_FILE_SIZE;
 const MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_COMPRESSION_RATIO: u64 = 1_000;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ArchiveEntry {
     pub filename: String,
     pub size: u64,
@@ -33,18 +33,17 @@ pub struct ExtractedFile {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ArchiveType {
     Zip,
-    Rar,
     SevenZ,
 }
 
-pub(crate) fn detect_archive_type(filename: &str) -> ArchiveType {
-    let lower = filename.to_lowercase();
+pub(crate) fn detect_archive_type(filename: &str) -> Result<ArchiveType, String> {
+    let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".rar") {
-        ArchiveType::Rar
+        Err("Inline RAR preview and extraction are not supported. RAR archives can be downloaded and opened externally.".into())
     } else if lower.ends_with(".7z") {
-        ArchiveType::SevenZ
+        Ok(ArchiveType::SevenZ)
     } else {
-        ArchiveType::Zip
+        Ok(ArchiveType::Zip)
     }
 }
 
@@ -63,7 +62,7 @@ fn generate_unique_temp_prefix(label: &str) -> String {
     )
 }
 
-/// Download a zip, rar, or 7z file from Telegram and return its directory listing.
+/// Download a ZIP or 7z file from Telegram and return its directory listing.
 #[tauri::command]
 pub async fn cmd_list_archive_contents(
     message_id: i32,
@@ -180,30 +179,15 @@ async fn prepare_archive_operation(
     state: &TelegramState,
     net_config: &Arc<NetworkConfig>,
     account: &AccountGuard,
-) -> Result<(grammers_client::Client, Media, String, u64), String> {
+) -> Result<(grammers_client::Client, Media, String, ArchiveType, u64), String> {
     let client_opt = { state.client.lock().await.clone() };
     let client = match client_opt {
         Some(c) => c,
         None => return Err("Telegram client is not connected".to_string()),
     };
 
-    account.validate_client(&client).await?;
-    let peer = resolve_peer(&client, folder_id, &state.peer_cache)
-        .await
-        .map_err(|e| format!("Failed to resolve peer: {}", e))?;
-
-    let messages = client
-        .get_messages_by_id(&peer, &[message_id])
-        .await
-        .map_err(|e| format!("Failed to fetch message: {}", e))?;
-
+    let msg = preview_message(&client, state, account, folder_id, message_id).await?;
     account.validate()?;
-    let msg = messages
-        .into_iter()
-        .flatten()
-        .next()
-        .ok_or("File not found")?;
-
     let media = msg.media().ok_or("Message has no media")?;
 
     let filename = match &media {
@@ -211,6 +195,18 @@ async fn prepare_archive_operation(
         _ => "unknown".to_string(),
     };
 
+    crate::crypto::policy::ensure_plaintext_media(
+        account,
+        &client,
+        folder_id,
+        message_id,
+        &media,
+        msg.text(),
+        crate::crypto::policy::PlaintextUse::Archive,
+    )
+    .await?;
+
+    let kind = detect_archive_type(&filename)?;
     let file_size = crate::commands::utils::media_size(&media);
 
     let max_bytes = net_config.archive_max_bytes();
@@ -222,7 +218,7 @@ async fn prepare_archive_operation(
         ));
     }
 
-    Ok((client, media, filename, max_bytes))
+    Ok((client, media, filename, kind, max_bytes))
 }
 
 #[derive(Serialize)]
@@ -339,6 +335,14 @@ fn telegram_archive_chunks(
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, String>> + use<> {
     let mut download = client.iter_download(media);
     async_stream::stream! {
+        #[cfg(feature = "native-e2e")]
+        if let Ok(bytes) = crate::native_e2e::PREVIEW_SOURCE.try_with(|source| {
+            source.downloaded.fetch_add(source.bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            bytes::Bytes::from_static(source.bytes)
+        }) {
+            yield Ok(bytes);
+            return;
+        }
         let mut count=0u64;
         while let Some(chunk)=download.next().await.transpose() {
             match chunk {
@@ -455,23 +459,28 @@ impl Write for VerifiedWriter<'_> {
     }
 }
 fn extract_reader<R: Read>(
-    reader: R,
+    mut reader: R,
     root: &Path,
     name: String,
     declared: u64,
     account: &Option<AccountGuard>,
 ) -> Result<PendingExtraction, String> {
     validate_account(account)?;
-    let (artifact, file) = ExtractedArtifact::create(root, &name)?;
-    let mut writer = VerifiedWriter { file, account };
-    // Read through EOF to verify the decoder's CRC. Taking one extra byte
-    // detects an understated length without allowing unbounded expansion.
-    let actual = std::io::copy(&mut reader.take(MAX_ARCHIVE_ENTRY_BYTES + 1), &mut writer)
-        .map_err(|error| format!("Archive extraction failed: {error}"))?;
-    if actual > MAX_ARCHIVE_ENTRY_BYTES {
+    if declared > MAX_ARCHIVE_ENTRY_BYTES {
         return Err("Archive entry exceeds the extraction size limit".into());
     }
-    if actual != declared {
+    let (artifact, file) = ExtractedArtifact::create(root, &name)?;
+    let mut writer = VerifiedWriter { file, account };
+    // Never write past the declaration. Probe EOF separately to verify
+    // decoder CRC and detect additional output without staging it.
+    let actual = std::io::copy(&mut reader.by_ref().take(declared), &mut writer)
+        .map_err(|error| format!("Archive extraction failed: {error}"))?;
+    if actual != declared
+        || reader
+            .read(&mut [0])
+            .map_err(|error| format!("Archive extraction failed: {error}"))?
+            != 0
+    {
         return Err("Archive entry length does not match its header".into());
     }
     writer.flush().map_err(|error| error.to_string())?;
@@ -589,7 +598,7 @@ fn read_sevenz_member<T>(
     archive: &sevenz_rust2::Archive,
     index: usize,
     validate_owner: impl Fn() -> Result<(), String>,
-    mut extract: impl FnMut(&sevenz_rust2::SevenZArchiveEntry, &mut dyn Read) -> Result<T, String>,
+    mut extract: impl FnMut(&sevenz_rust2::ArchiveEntry, &mut dyn Read) -> Result<T, String>,
 ) -> Result<T, String> {
     let target = archive
         .files
@@ -604,106 +613,45 @@ fn read_sevenz_member<T>(
     }
     let block = archive
         .stream_map
-        .file_folder_index
+        .file_block_index
         .get(index)
         .copied()
         .flatten()
         .ok_or("Missing 7z data block")?;
     let mut source = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let mut output = None;
-    sevenz_rust2::BlockDecoder::new(block, archive, &[], &mut source)
-        .for_each_entries(&mut |entry, input| {
-            validate_owner().map_err(sevenz_rust2::Error::other)?;
-            if std::ptr::eq(entry, target) {
-                output = Some(extract(entry, input).map_err(sevenz_rust2::Error::other)?);
-                return Ok(false);
-            }
-            if !entry.has_stream {
-                return Ok(true);
-            }
-            if entry.size > MAX_ARCHIVE_ENTRY_BYTES {
-                return Err(sevenz_rust2::Error::other(
-                    "Archive entry exceeds the extraction size limit",
-                ));
-            }
-            let copied = std::io::copy(&mut input.take(entry.size + 1), &mut std::io::sink())?;
-            if copied != entry.size {
-                return Err(sevenz_rust2::Error::other("7z entry size mismatch"));
-            }
-            Ok(true)
-        })
-        .map_err(|error| format!("7z extraction failed: {error}"))?;
-    output.ok_or_else(|| "Archive entry index not found".into())
-}
-
-#[cfg(not(target_os = "android"))]
-fn rar_operation(
-    path: &Path,
-    setup: &ArchiveDownload,
-    index: Option<usize>,
-    filename: &str,
-) -> Result<PendingOutput, String> {
-    validate_account(&setup.account)?;
-    let listing = unrar::Archive::new(path)
-        .open_for_listing()
-        .map_err(|error| error.to_string())?;
-    let mut entries = Vec::new();
-    for header in listing {
-        if entries.len() >= MAX_ARCHIVE_ENTRIES {
-            return Err(format!(
-                "Archive contains more than {MAX_ARCHIVE_ENTRIES} entries"
+    sevenz_rust2::BlockDecoder::new(
+        1,
+        block,
+        archive,
+        &sevenz_rust2::Password::default(),
+        &mut source,
+    )
+    .for_each_entries(&mut |entry, input| {
+        validate_owner().map_err(|message| sevenz_rust2::Error::Other(message.into()))?;
+        if std::ptr::eq(entry, target) {
+            output = Some(
+                extract(entry, input)
+                    .map_err(|message| sevenz_rust2::Error::Other(message.into()))?,
+            );
+            return Ok(false);
+        }
+        if !entry.has_stream {
+            return Ok(true);
+        }
+        if entry.size > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(sevenz_rust2::Error::Other(
+                "Archive entry exceeds the extraction size limit".into(),
             ));
         }
-        let header = header.map_err(|error| error.to_string())?;
-        entries.push(ArchiveEntry {
-            filename: header.filename.to_string_lossy().into_owned(),
-            size: header.unpacked_size,
-            compressed_size: header.unpacked_size,
-            is_dir: header.is_directory(),
-        });
-    }
-    validate_archive_entries(&entries)?;
-    check_non_empty(&entries, filename, "RAR")?;
-    let Some(target) = index else {
-        return Ok(PendingOutput::Entries(entries));
-    };
-    let mut archive = unrar::Archive::new(path)
-        .open_for_processing()
-        .map_err(|error| error.to_string())?;
-    let mut current = 0;
-    while let Some(header) = archive.read_header().map_err(|error| error.to_string())? {
-        validate_account(&setup.account)?;
-        if current != target {
-            current += 1;
-            archive = header.skip().map_err(|error| error.to_string())?;
-            continue;
+        let copied = std::io::copy(&mut input.take(entry.size + 1), &mut std::io::sink())?;
+        if copied != entry.size {
+            return Err(sevenz_rust2::Error::Other("7z entry size mismatch".into()));
         }
-        if header.entry().is_directory() {
-            return Err("Cannot extract a directory entry".into());
-        }
-        let size = header.entry().unpacked_size;
-        let name = sanitise_entry_name(&header.entry().filename.to_string_lossy(), target);
-        let (artifact, file) = ExtractedArtifact::create(&setup.root, &name)?;
-        drop(file);
-        // The native decoder writes to this explicit private filename, never
-        // to an archive-supplied path, and verifies its CRC during extraction.
-        header
-            .extract_to(&artifact.path)
-            .map_err(|error| error.to_string())?;
-        let actual = std::fs::metadata(&artifact.path)
-            .map_err(|error| error.to_string())?
-            .len();
-        if actual > MAX_ARCHIVE_ENTRY_BYTES || actual != size {
-            return Err("Archive entry exceeds its declared size or extraction size limit".into());
-        }
-        validate_account(&setup.account)?;
-        return Ok(PendingOutput::Extracted(PendingExtraction {
-            artifact,
-            filename: name,
-            size: actual,
-        }));
-    }
-    Err("Archive entry index not found".into())
+        Ok(true)
+    })
+    .map_err(|error| format!("7z extraction failed: {error}"))?;
+    output.ok_or_else(|| "Archive entry index not found".into())
 }
 
 async fn download_archive(
@@ -719,7 +667,7 @@ async fn download_archive(
             .map_err(|error| error.to_string())?,
         None,
     )?;
-    let (client, media, filename, max_bytes) =
+    let (client, media, filename, kind, max_bytes) =
         prepare_archive_operation(message, folder, state, config, &account).await?;
     let setup = ArchiveDownload {
         root: staging_root()?,
@@ -727,7 +675,6 @@ async fn download_archive(
         expected_bytes: Some(crate::commands::utils::media_size(&media)).filter(|size| *size > 0),
         account: Some(account.clone()),
     };
-    let kind = detect_archive_type(&filename);
     let expected = crate::commands::utils::media_size(&media);
     let reservation = crate::bandwidth::BandwidthReservation::download(
         app.state::<Arc<crate::bandwidth::BandwidthManager>>()
@@ -746,10 +693,6 @@ async fn download_archive(
         reservation,
         expected,
     );
-    #[cfg(target_os = "android")]
-    if kind == ArchiveType::Rar {
-        return Err("RAR archives are not supported on Android".into());
-    }
     ArchiveBatch::stage(download, setup, filename, kind).await
 }
 
@@ -775,7 +718,6 @@ impl ArchiveBatch {
     {
         let extension = match kind {
             ArchiveType::Zip => "zip",
-            ArchiveType::Rar => "rar",
             ArchiveType::SevenZ => "7z",
         };
         let staging = stage_archive_chunks(download, &setup, extension).await?;
@@ -803,19 +745,9 @@ pub(crate) async fn archive_operation(
     validate_account(&publish_account)?;
     let pending = tokio::task::spawn_blocking(move || {
         let path = &source.staging.archive_path;
-        if source.kind == ArchiveType::Zip {
-            zip_operation(path, &source.setup, entry, &source.filename)
-        } else if source.kind == ArchiveType::SevenZ {
-            sevenz_operation(path, &source.setup, entry, &source.filename)
-        } else {
-            #[cfg(not(target_os = "android"))]
-            {
-                rar_operation(path, &source.setup, entry, &source.filename)
-            }
-            #[cfg(target_os = "android")]
-            {
-                Err("RAR archives are not supported on Android".into())
-            }
+        match source.kind {
+            ArchiveType::Zip => zip_operation(path, &source.setup, entry, &source.filename),
+            ArchiveType::SevenZ => sevenz_operation(path, &source.setup, entry, &source.filename),
         }
     })
     .await
@@ -853,6 +785,16 @@ fn check_non_empty(entries: &[ArchiveEntry], filename: &str, label: &str) -> Res
     Ok(())
 }
 
+fn add_entry_size(total: u64, size: u64) -> Result<u64, String> {
+    if size > MAX_ARCHIVE_ENTRY_BYTES {
+        return Err("Archive entry exceeds the extraction size limit".into());
+    }
+    total
+        .checked_add(size)
+        .filter(|sum| *sum <= MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES)
+        .ok_or_else(|| "Archive exceeds the total uncompressed size limit".into())
+}
+
 fn validate_archive_entries(entries: &[ArchiveEntry]) -> Result<(), String> {
     if entries.len() > MAX_ARCHIVE_ENTRIES {
         return Err(format!(
@@ -861,17 +803,12 @@ fn validate_archive_entries(entries: &[ArchiveEntry]) -> Result<(), String> {
     }
     let mut total = 0_u64;
     for entry in entries.iter().filter(|entry| !entry.is_dir) {
-        if entry.size > MAX_ARCHIVE_ENTRY_BYTES {
-            return Err("Archive entry exceeds the extraction size limit".to_string());
-        }
-        total = total
-            .checked_add(entry.size)
-            .ok_or_else(|| "Archive uncompressed size overflowed".to_string())?;
-        if total > MAX_ARCHIVE_TOTAL_UNCOMPRESSED_BYTES {
-            return Err("Archive exceeds the total uncompressed size limit".to_string());
-        }
+        total = add_entry_size(total, entry.size)?;
         if entry.compressed_size > 0
-            && entry.size / entry.compressed_size > MAX_ARCHIVE_COMPRESSION_RATIO
+            && entry.size
+                > entry
+                    .compressed_size
+                    .saturating_mul(MAX_ARCHIVE_COMPRESSION_RATIO)
         {
             return Err("Archive entry exceeds the compression ratio limit".to_string());
         }

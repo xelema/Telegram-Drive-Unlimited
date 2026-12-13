@@ -5,15 +5,18 @@ kept in sync with the latest upstream release. It does two things differently.
 
 ### 1. Unlimited uploads - files bigger than Telegram's 2 GB cap
 
-Telegram refuses a document larger than 2 GB. This fork lifts that ceiling: anything bigger
-is split on upload into parts of just under 2 GB, named after the original file
-(`movie.mkv.tgdpart001-004`), and rebuilt into a single file on download.
+Telegram refuses a document larger than 2 GB. Since 4.6.0, upstream splits bigger desktop
+uploads itself (its TDMP1 multipart format, parts of about 1.9 GB, encrypted files included),
+so this fork now uses that format for every new upload. What the fork adds on top:
 
-- The parts appear in the app as **one file**, with its real name and total size.
-- Downloading writes every part back into the original file - no temporary file - and each
-  part is checksum-verified.
-- Rename, move, delete and forward apply to the whole set of parts.
-- An interrupted upload resumes by skipping the parts that are already stored and valid.
+- **Parts are sent one at a time.** Each part goes through
+  `app/src-tauri/src/sequential_upload.rs`, which avoids Telegram's `FLOOD_PREMIUM_WAIT` on
+  free accounts.
+- **Files split by earlier fork versions keep working.** Uploads made before 4.6.0 were
+  stored as `.tgdpart` sets (`movie.mkv.tgdpart001-004`). They still appear as **one file**
+  with their real name and total size, download back into the original file with every
+  part checksum-verified, and rename, move and delete still apply to the whole set
+  (`app/src-tauri/src/legacy_split.rs`). Nothing needs to be converted.
 - The parts are ordinary Telegram messages, so the data stays reachable from the official
   Telegram clients even without this app.
 
@@ -23,7 +26,8 @@ Upstream shows sponsor placements and serves them from a local ad endpoint. All 
 removed here:
 
 - the desktop banner, the Android banner and the one-time startup ad gateway are gone;
-- the ad-serving routes and the injected ad HTML in the local streaming server are gone;
+- the sponsor listener, the ad-serving routes and the injected ad HTML in the local
+  streaming server are gone;
 - nothing is ever requested from an ad network.
 
 Upstream's "supporter license" code is still present - it is upstream's payment
@@ -33,25 +37,26 @@ integration, not an ad - but the app no longer shows advertisements to anyone.
 
 - **No transfer quota.** Bandwidth usage is still counted and displayed, but the weekly cap
   is not enforced: a transfer is never refused for exceeding it.
-- **Large uploads sent one part at a time.** WebDAV, REST API, split-file and
+- **Large uploads sent one part at a time.** WebDAV, REST API, remote URL, multipart and
   non-resumable desktop uploads send a large file's parts sequentially
-  (`app/src-tauri/src/sequential_upload.rs`), which avoids Telegram's `FLOOD_PREMIUM_WAIT`
-  on free accounts. Builds use upstream's pinned Telegram client (`Lonami/grammers` `d07f96f`).
-- The fork's Android content-URI streaming uploader was dropped in favour of upstream's own
-  Android implementation, so split files are desktop-only for now.
+  (`app/src-tauri/src/sequential_upload.rs`). Builds use upstream's pinned Telegram client
+  (`Lonami/grammers` `d07f96f`).
+- Split files are a desktop feature, as upstream's multipart format is desktop-only.
 
 ### Limits worth knowing
 
-- Split files are download-only: no streaming, no preview and no share links.
-- Encrypted uploads are not split, so an encrypted file is still capped at 2 GB. To upload
-  a bigger file, choose **Store** instead of **Store & protect**.
+- Older `.tgdpart` sets are download-only: no streaming, no preview and no share links.
+  Files uploaded with 4.6.0 or later follow upstream's multipart rules instead (seeking
+  across parts in supported media, Folder Sync skips them).
+- A multipart file holds at most 128 parts.
 - Uploads from a remote URL are still capped at 2 GB.
 - Telegram Drive is not affiliated with Telegram FZ-LLC, and no Telegram account has
   literally unlimited storage.
 
 Everything else - features, installers, build instructions and documentation - comes from
-upstream and is described below. Note that upstream publishes no licence file: the MIT
-licence in this repository covers this fork's own additions, not upstream's code.
+upstream and is described below. Telegram Drive is licensed by its author under the GNU
+General Public License, version 3 only ([LICENSE](LICENSE)), and so is this fork as a whole.
+The fork's own additions are also offered under the MIT licence ([LICENSE-FORK](LICENSE-FORK)).
 
 ---
 
@@ -73,7 +78,7 @@ Organize, transfer, preview, stream, sync, and share the files you keep in Saved
 [![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/029fb97b-a54a-4566-a1eb-aa1a5039065d.svg)](https://oosmetrics.com/repo/caamer20/Telegram-Drive)
 [![oosmetrics](https://api.oosmetrics.com/api/v1/badge/achievement/2aa6f3f9-fd8a-4523-bd73-6625ee6a948a.svg)](https://oosmetrics.com/repo/caamer20/Telegram-Drive)
 
-[Download for desktop](https://github.com/caamer20/Telegram-Drive/releases/latest) · [Download Android 4.1.3](https://github.com/caamer20/Telegram-Drive/releases/tag/Androidv4.1.3) · [Product website](https://telegram-drive.com/) · [Changelog](CHANGELOG.md)
+[Latest stable desktop release](https://github.com/caamer20/Telegram-Drive/releases/latest) · [Download Android 4.1.3](https://github.com/caamer20/Telegram-Drive/releases/tag/Androidv4.1.3) · [Product website](https://telegram-drive.com/) · [Cameron Amer](https://www.cameronamer.com) · [Changelog](CHANGELOG.md) · [Code Signing Policy](Docs/CODE_SIGNING.md)
 
 </div>
 
@@ -82,7 +87,7 @@ Organize, transfer, preview, stream, sync, and share the files you keep in Saved
 Telegram Drive turns Telegram's familiar file storage into a focused, desktop-style workspace. The app connects directly to Telegram with credentials you provide; it does not run a separate file-storage or relay service. Every application feature is available without payment.
 
 > [!IMPORTANT]
-> Telegram Drive is an independent project and is not affiliated with Telegram FZ-LLC. Files remain subject to Telegram's account, service, and per-file limits. Telegram Drive should not be treated as literally unlimited storage or as the only backup of important data.
+> Telegram Drive is an independent project and is not affiliated with Telegram FZ-LLC. Telegram provides unlimited cloud storage with no fixed total storage quota, subject to Telegram’s account, service, and rate limits. Telegram Drive caps each stored object at 2 GB. Desktop 4.6.0 introduces [TDMP1 splitting](Docs/TDMP1_FORMAT.md) for larger manual uploads. Earlier builds and Folder Sync retain the per-file limit. Keep an independent backup of important files.
 
 ## Contents
 
@@ -112,14 +117,14 @@ Telegram Drive turns Telegram's familiar file storage into a focused, desktop-st
 
 ## Download and install
 
-Desktop **4.2.1** and Android / Google TV **4.1.3** use separate version lines. The desktop release does not update or include Android or Google TV. Downloads are listed below.
+[Latest stable desktop release](https://github.com/caamer20/Telegram-Drive/releases/latest) opens the published GitHub release. Choose the asset for your platform below. The source tree can include features still in development for desktop 4.6.0. Android / Google TV **4.1.3** ships separately.
 
 | Platform | Download | Notes |
 | --- | --- | --- |
-| **Windows x64** | [Installer](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive_4.2.1_x64-setup.exe) | Includes the required Microsoft Visual C++ runtime setup |
-| **macOS — Apple Silicon** | [DMG](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive_4.2.1_aarch64.dmg) | For M-series Macs |
-| **macOS — Intel** | [DMG](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive_4.2.1_x64.dmg) | For Intel-based Macs |
-| **Linux x64** | [AppImage](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive_4.2.1_amd64.AppImage) · [Debian](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive_4.2.1_amd64.deb) · [RPM](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/Telegram.Drive-4.2.1-1.x86_64.rpm) · [Arch](https://github.com/caamer20/Telegram-Drive/releases/download/v4.2.1/telegram-drive-bin-4.2.1-1-x86_64.pkg.tar.zst) | Choose your distribution; Arch updates remain managed by pacman |
+| **Windows x64** | Windows installer (`_x64-setup.exe`) | Includes the required Microsoft Visual C++ runtime setup |
+| **macOS — Apple Silicon** | Apple Silicon disk image (`_aarch64.dmg`) | For M-series Macs |
+| **macOS — Intel** | Intel disk image (`_x64.dmg`) | For Intel-based Macs |
+| **Linux x64** | AppImage, Debian (`.deb`), RPM (`.rpm`) or Arch (`.pkg.tar.zst`) | Choose your distribution. Arch updates remain managed by pacman. |
 | **Android phones and tablets** | [Signed universal APK](https://github.com/caamer20/Telegram-Drive/releases/download/Androidv4.1.3/Telegram-Drive-v4.1.3-android-universal.apk) | Android 7.0 or newer; supports ARM64, ARMv7, x86, and x86_64 |
 | **Android TV / Google TV** | [Signed TV-compatible APK](https://github.com/caamer20/Telegram-Drive/releases/download/Androidv4.1.3/Telegram-Drive-v4.1.3-android-universal.apk) | The same universal package includes the TV launcher and remote navigation |
 
@@ -186,7 +191,7 @@ The application caps a Telegram object at exactly **2,000,000,000 bytes**. Encry
 - Video playback with seeking, HLS/fMP4 streaming, remuxing/transcoding fallbacks, and cache recovery for supported plaintext media.
 - Desktop MP4/M4V/MOV uploads in Media mode attach a locally generated JPEG preview and video dimensions/duration. Windows uses its native media decoder first; macOS/Linux need FFmpeg. If decoding is unavailable, choose File mode. Original video bytes are preserved; immediate streaming requires early MP4 metadata.
 - Native Android playback with system media controls, resume, subtitle/audio-track selection, playback speed, and Picture-in-Picture where supported.
-- ZIP, RAR, and 7z archive browsing and extraction, including extraction back into Telegram Drive where the platform supports it.
+- Browse and extract ZIP and 7z archives, including extraction back into Telegram Drive where supported. Download RAR and TAR archives or open them in an external app.
 - Offline preview-cache controls for recently viewed standard files.
 - Recorded plain previews, thumbnails and ready offline copies from 3.9.x retain external opening after an update. The first open verifies and registers each private cache file; arbitrary files and edited copies remain refused.
 
@@ -275,10 +280,12 @@ The following operations fail closed for encrypted objects while retaining their
 
 - In-app encrypted image and archive previews.
 - Encrypted thumbnails, HLS/fMP4 remuxing, and transcoding.
-- Local plaintext share links and REST/local-server plaintext access.
-- WebDAV read, overwrite, rename, move, copy, and delete operations.
+- Local plaintext share links and REST plaintext access.
+- WebDAV overwrite, rename, move, copy, delete and multipart reads.
 - Remote rename of encrypted Telegram media.
 - Plaintext-to-encrypted migration, decrypt-in-place migration, rekey/slot-management UI, and full format migration.
+
+In desktop 4.6.0, [WebDAV protected reads](WEBDAV_GUIDE.md#reading-protected-files) are off by default. If you enable **Read protected files while unlocked**, a local client with the private link can read names and plaintext for single-document files the active vault can authenticate. Locking the vault or switching accounts revokes open reads. Your client may keep copies it already received. Use the desktop app for multipart files.
 
 TDENC2-protected audio, video, and PDF content can stream in supported in-app viewers while the vault is unlocked. The session-scoped credential is revoked when the vault locks, and the app does not publish a persistent plaintext copy. Download and authenticate other encrypted files before opening them in another application.
 
@@ -293,6 +300,7 @@ TDENC2-protected audio, video, and PDF content can stream in supported in-app vi
 - The REST API stores only a hash of its generated key; the plaintext key is shown once.
 - WebDAV capability links are shown once and can be revoked by regeneration.
 - Proxy credentials use the operating system's secure credential manager.
+- Free builds can contact the sponsor provider. See the [sponsor disclosure](PRIVACY.md) for network and browser information it may receive.
 - Optional supporter verification receives no Telegram credentials or file activity and does not create a purchaser email profile.
 
 Read the complete [Privacy Policy](PRIVACY.md), [WebDAV guide](WEBDAV_GUIDE.md), and [REST API reference](REST_API_Documentation.md).
@@ -368,11 +376,13 @@ Do not expose these ports to a LAN or the internet. See the [REST API endpoint r
 | --- | --- |
 | [Changelog](CHANGELOG.md) | Release notes, compatibility information, and upgrade history |
 | [Privacy Policy](PRIVACY.md) | Local data, Telegram data flow, crash reporting, sponsors, sharing, and supporter privacy |
+| [Verified file exports](Docs/VERIFIED_FILE_EXPORTS.md) | Keep a local copy and recover it before signing in |
 | [Incident and release recovery](Docs/INCIDENT_AND_RELEASE_RECOVERY.md) | Operational owners, containment, safe recovery and evidence for resuming release |
 | [Portable organization backup design](Docs/WORKSPACE_PORTABILITY.md) | Proposed encrypted format, merge preview and backward-compatible restore acceptance |
 | [Security Policy](SECURITY.md) | Private vulnerability reporting, redaction guidance, and responsible testing boundaries |
 | [Folder Sync guide](SYNC_GUIDE.md) | Sync safety model, limits, conflict resolution, and integration behavior |
 | [WebDAV guide](WEBDAV_GUIDE.md) | Setup instructions for macOS, Windows, and Linux clients |
+| [Desktop command line](cli/README.md) | Build the optional `td` client and connect it to the desktop REST API |
 | [REST API reference](REST_API_Documentation.md) | Authentication, endpoints, request examples, and error responses |
 | [Linux packaging guide](Docs/LINUX_PACKAGING.md) | Linux formats, Arch installation, rendering safe mode, diagnostics, and release safeguards |
 | [Linux/Arch implementation plan](Docs/LINUX_ARCH_IMPLEMENTATION_PLAN.md) | Design decisions, compatibility rules, release gates, acceptance matrix, and rollback |
@@ -484,3 +494,7 @@ Telegram Drive is not affiliated with Telegram FZ-LLC. Use the application respo
 ### TV field navigation
 
 With TV directional navigation, arrows edit a focused native field. After finishing an edit (or closing a native select picker), press Escape to return that field to directional navigation; the next arrow moves focus to another control. Enter resumes editing. A second Escape while already in navigation mode keeps the normal dialog-close behavior. Browser Escape is verified; physical Google TV Back event delivery and remote acceptance remain unrun.
+
+## License
+
+Copyright © 2026 Cameron Amer. Telegram Drive is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Third-party components retain their own licenses. The optional lifetime ad-free entitlement is described in the [Supporter Terms](SUPPORTER_TERMS.md).

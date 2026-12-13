@@ -10,7 +10,7 @@ use std::{
 };
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-struct StableId {
+pub(crate) struct StableId {
     volume: u64,
     id: [u8; 16],
 }
@@ -20,7 +20,7 @@ impl StableId {
     }
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-struct Identity {
+pub(crate) struct Identity {
     length: u64,
     modified_nanos: u128,
     #[cfg(unix)]
@@ -33,7 +33,7 @@ struct Identity {
     stable: Option<StableId>,
 }
 impl Identity {
-    fn usable(&self) -> bool {
+    pub(crate) fn usable(&self) -> bool {
         self.length != 0
             && self.modified_nanos != 0
             && self.changed_nanos.is_some_and(|value| value != 0)
@@ -99,7 +99,8 @@ fn context(account: &AccountGuard, store: &Store) -> Result<Option<ReuseContext>
     let Some(epoch) = store.record::<String>(EPOCH_KIND, "identity")? else {
         return Ok(None);
     };
-    let session = File::open(account.root.join("telegram.session")).map_err(|e| e.to_string())?;
+    let session = File::open(crate::profiles::active_session_path(&account.root)?)
+        .map_err(|e| e.to_string())?;
     Ok(file_identity(&session)?
         .stable
         .filter(StableId::usable)
@@ -196,11 +197,35 @@ fn verify_location(
     }
     Ok(())
 }
-fn file_identity(file: &File) -> Result<Identity, String> {
+pub(crate) fn opened_stable_id(file: &File) -> Result<StableId, String> {
+    file_identity(file)?
+        .stable
+        .filter(StableId::usable)
+        .ok_or_else(|| "STORAGE_UNAVAILABLE: stable file identity required".into())
+}
+
+pub(crate) fn opened_directory_id(directory: &File) -> Result<StableId, String> {
+    let metadata = directory.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
+        return Err("STORAGE_UNAVAILABLE: expected an open directory".into());
+    }
+    identity_from_metadata(directory, metadata)?
+        .stable
+        .filter(StableId::usable)
+        .ok_or_else(|| "STORAGE_UNAVAILABLE: stable directory identity required".into())
+}
+
+pub(crate) fn file_identity(file: &File) -> Result<Identity, String> {
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
         return Err("FILE_OPEN_REFUSED: Opened file is not regular".into());
     }
+    identity_from_metadata(file, metadata)
+}
+
+fn identity_from_metadata(file: &File, metadata: std::fs::Metadata) -> Result<Identity, String> {
+    #[cfg(not(windows))]
+    let _ = file;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     let mut identity = Identity {
@@ -356,6 +381,50 @@ fn digest(file: &mut File) -> Result<String, String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+/// Read prior production evidence without adopting or re-registering current bytes.
+/// A legacy cache without evidence can still be copied, but gains no historical claim.
+pub(crate) fn export_digest(
+    account: &AccountGuard,
+    path: &Path,
+    file: &File,
+) -> Result<Option<String>, String> {
+    account.validate()?;
+    let store = Store::open(&account.root, account.owner)?;
+    let mut statement = store
+        .db
+        .prepare("SELECT value FROM workspace_records WHERE kind='external-produced-v1' AND id=?")
+        .map_err(|e| format!("LOCAL_IO: {e}"))?;
+    statement
+        .bind((1, key(path).as_str()))
+        .map_err(|e| format!("LOCAL_IO: {e}"))?;
+    if statement.next().map_err(|e| format!("LOCAL_IO: {e}"))? != sqlite::State::Row {
+        return Ok(None);
+    }
+    let raw = statement
+        .read::<String, _>(0)
+        .map_err(|e| format!("LOCAL_IO: {e}"))?;
+    let record: ProducedFile =
+        serde_json::from_str(&raw).map_err(|_| "EXPORT_SOURCE_UNVERIFIED")?;
+    if record.digest.len() != 64 || !record.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("EXPORT_SOURCE_UNVERIFIED".into());
+    }
+    let canonical = path.canonicalize().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "FILE_NOT_FOUND".into()
+        } else {
+            format!("LOCAL_IO: {:?}", e.kind())
+        }
+    })?;
+    if record.canonical != canonical
+        || !record
+            .identity
+            .strict_matches(&file_identity(file).map_err(|e| format!("LOCAL_IO: {e}"))?)
+    {
+        return Err("FILE_CHANGED".into());
+    }
+    Ok(Some(record.digest))
+}
+
 /// Call only after successful production/publication and existing protection checks.
 pub(crate) fn register(account: &AccountGuard, path: &Path) -> Result<(), String> {
     register_checked(account, path, || Ok(()), false, None)
@@ -367,6 +436,27 @@ fn register_checked(
     legacy: bool,
     access: Option<Access>,
 ) -> Result<(), String> {
+    register_produced(account, path, check, legacy, access, None)
+}
+
+#[cfg(desktop)]
+pub(crate) async fn register_verified(
+    account: AccountGuard,
+    path: PathBuf,
+    expected: String,
+) -> Result<(), String> {
+    blocking(move || register_produced(&account, &path, || Ok(()), false, None, Some(&expected)))
+        .await
+}
+
+fn register_produced(
+    account: &AccountGuard,
+    path: &Path,
+    check: impl Fn() -> Result<(), String>,
+    legacy: bool,
+    access: Option<Access>,
+    expected: Option<&str>,
+) -> Result<(), String> {
     account.validate()?;
     check()?;
     let (absolute, canonical, mut file, identity) = opened_location(path)?;
@@ -376,7 +466,8 @@ fn register_checked(
     if store
         .record::<ProducedFile>("external-produced-v1", &record_key)?
         .is_some_and(|saved| {
-            saved.canonical == canonical
+            expected.is_none()
+                && saved.canonical == canonical
                 && saved.identity == identity
                 && saved.reuse == reuse
                 && saved.access == access
@@ -385,6 +476,9 @@ fn register_checked(
         return account.validate();
     }
     let digest = digest(&mut file)?;
+    if expected.is_some_and(|trusted| trusted != digest) {
+        return Err("FILE_OPEN_REFUSED: The verified file changed during publication".into());
+    }
     verify_location(&absolute, &canonical, &file, &identity)?;
     store.transaction(|| {
         account.validate()?;

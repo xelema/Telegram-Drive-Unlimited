@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { desktopFixture, openSettings } from './desktop-413-fixture';
+import { desktopFixture as desktopWithWebDav } from './desktop-fixture';
 
 const presets = [
   ['default-dark', 'Default Dark'], ['charcoal', 'Charcoal'], ['nord', 'Nord'],
@@ -179,4 +180,123 @@ test('a short-form custom accent keeps its palette and readable button text afte
   await page.reload(); await openSettings(page); await themes(page);
   await expect(settings(page).locator('input[type=text]').and(settings(page).getByRole('textbox', { name: 'Primary', exact: true }))).toHaveValue('#123');
   await expect.poll(() => done.evaluate(element => getComputedStyle(element).color)).toBe('rgb(255, 255, 255)');
+});
+
+test('settings search focuses the specific control in a collapsed section without changing it', async ({page}) => {
+  await desktopFixture(page);
+  await page.goto('/');
+  await openSettings(page);
+  const nav = settings(page).getByRole('navigation');
+  const search = nav.getByRole('searchbox');
+  const label = 'Enable API Server';
+  await search.fill(label);
+  await nav.getByRole('button', {name:label, exact:true}).click();
+  const toggle = settings(page).getByRole('switch', {name:label,exact:true});
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toHaveAttribute('aria-checked', 'false');
+});
+
+test('settings search focuses controls across lazy network tabs', async ({ page }) => {
+  await desktopWithWebDav(page);
+  await page.goto('/');
+  await openSettings(page);
+  const nav = settings(page).getByRole('navigation');
+  const search = nav.getByRole('searchbox');
+  for (const [tab, label] of [
+    ['general', 'Enable API Server'],
+    ['proxy', 'Enable Proxy'],
+    ['vpn', 'VPN Mode'],
+    ['webdav', 'Enable WebDAV server'],
+    ['general', 'Enable API Server'],
+  ]) {
+    await search.fill(label);
+    await nav.getByRole('button', { name: label, exact: true }).press('Enter');
+    const pane = settings(page).locator(`[data-settings-pane="${tab}"]`);
+    await expect(pane.getByRole('switch', { name: label, exact: true })).toBeFocused({ timeout: 2500 });
+  }
+});
+
+test('a pending WebDAV credential belongs only to its open settings session', async ({ page }) => {
+  await desktopWithWebDav(page);
+  await page.goto('/');
+  await openSettings(page);
+  await page.evaluate(() => {
+    const host = window as any;
+    const invoke = host.__TAURI_INTERNALS__.invoke;
+    host.__TAURI_INTERNALS__.invoke = (command: string, ...args: unknown[]) => {
+      if (command !== 'cmd_regenerate_webdav_token') return invoke(command, ...args);
+      return new Promise(resolve => {
+        host.deliverWebDav = (url: string) => {
+          delete host.deliverWebDav;
+          resolve({ token: 'disposable', url });
+        };
+      });
+    };
+  });
+  const dialog = settings(page);
+  const openDav = async () => {
+    await dialog.getByRole('button', { name: 'Advanced', exact: true }).click();
+    await dialog.getByRole('button', { name: /^WebDAV/ }).click();
+  };
+  const rotate = async () => {
+    await dialog.getByRole('button', { name: 'Regenerate', exact: true }).click();
+    await page.getByRole('dialog', { name: 'Regenerate WebDAV link?' })
+      .getByRole('button', { name: 'Regenerate', exact: true }).click();
+    await page.waitForFunction(() => typeof (window as any).deliverWebDav === 'function');
+  };
+  const first = 'http://127.0.0.1:8551/dav/first-disposable/';
+  const late = 'http://127.0.0.1:8551/dav/late-disposable/';
+  await openDav();
+  await rotate();
+  await dialog.getByRole('button', { name: 'General', exact: true }).click();
+  await expect(dialog.locator('[data-settings-pane=webdav]')).toHaveCount(0);
+  await page.evaluate(url => (window as any).deliverWebDav(url), first);
+  await openDav();
+  await expect(dialog.getByText(first, { exact: true })).toBeVisible();
+  await rotate();
+  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await openSettings(page);
+  await openDav();
+  await page.evaluate(url => (window as any).deliverWebDav(url), late);
+  await expect(dialog.getByRole('button', { name: 'Regenerate', exact: true })).toBeEnabled();
+  await expect(dialog.getByText(first, { exact: true })).toHaveCount(0);
+  await expect(dialog.getByText(late, { exact: true })).toHaveCount(0);
+});
+
+test('restoring a palette cannot inject CSS rules or out-of-range colors', async ({ page }) => {
+  await desktopFixture(page);
+  await page.addInitScript(() => {
+    const rule = '#111111; } body { background-image: url(data:image/png;base64,AA==); } :root { --x: #000000';
+    localStorage.setItem('user-themes', JSON.stringify([{
+      id: 'restored', name: 'Restored', isDark: true, palette: {
+        bg: rule, border: rule, surface: 'rgb(256,0,0)', text: '#101114',
+        primary: '#abcdef', subtext: 'rgb(255,255,255)', secondary: 'rgba(1,2,3,1.1)',
+        hover: 'rgba(20,30,40,0.5)',
+      },
+    }]));
+    localStorage.setItem('active-custom-theme-id', 'restored');
+  });
+  await page.goto('/');
+  const root = page.locator('html');
+  await expect(root).toHaveClass(/custom-theme/);
+  expect(await page.locator('body').evaluate(el => getComputedStyle(el).backgroundImage)).toBe('none');
+  await expect(page.locator('#dynamic-theme')).toHaveCount(0);
+  const value = (name: string) => root.evaluate((el, key) =>
+    getComputedStyle(el).getPropertyValue('--color-telegram-' + key).trim(), name);
+  expect(await value('bg')).toBe('#101114');
+  expect(await value('surface')).toBe('#1b1c20');
+  expect(await value('border')).toMatch(/^#[0-9a-f]{6}$/i);
+  expect(await value('secondary')).toBe('#63a9ff');
+  expect(await value('primary')).toBe('#abcdef');
+  expect(await value('hover')).toBe('rgba(20,30,40,0.5)');
+  expect(await value('text')).toBe('#ffffff');
+  expect(await value('subtext')).toBe('rgb(255,255,255)');
+
+  await openSettings(page);
+  await themes(page);
+  await settings(page).getByRole('button', { name: 'Reset to Default', exact: true }).click();
+  await expect(root).not.toHaveClass(/custom-theme/);
+  expect(await root.evaluate(el => Array.from((el as HTMLElement).style)
+    .filter(key => key.startsWith('--color-')))).toEqual([]);
 });

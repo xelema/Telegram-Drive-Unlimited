@@ -21,6 +21,7 @@ where
         tokio::task::spawn_blocking(move || {
             publication.persist(|| {
                 let connection = database.lock().map_err(|_| "Database lock poisoned")?;
+                publication.account.validate()?;
                 operation(&connection)
             })
         })
@@ -48,12 +49,7 @@ pub async fn upsert_inventory_chunk(
             .map_err(|error| error.to_string())?;
         let result = (|| {
             for mut file in files {
-                if file.encryption_state != "plain" {
-                    file.name = "Protected file".into();
-                    file.mime_type = Some("application/octet-stream".into());
-                    file.file_ext = None;
-                    file.encryption_state = "encrypted_locked".into();
-                }
+                file.redact_protected();
                 let mut statement = connection
                     .prepare(
                         "INSERT INTO file_inventory (

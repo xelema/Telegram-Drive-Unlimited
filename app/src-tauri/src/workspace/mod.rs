@@ -1,27 +1,33 @@
 mod account;
-#[cfg(feature = "native-e2e")]
-pub(crate) use account::test_account_validation_counts;
 #[cfg(all(
     feature = "native-e2e",
     not(any(target_os = "android", target_os = "ios"))
 ))]
 pub(crate) use account::with_fixture_session_file_replacement;
+#[cfg(feature = "native-e2e")]
+pub(crate) use account::{test_account_validation_counts, test_suspend_during_commit};
 pub mod assets;
 pub(crate) mod cache_core;
 pub mod cleanup;
+pub(crate) mod content_hash;
 pub mod device_cache;
+pub(crate) mod encrypted_alias;
 pub mod envelope_cache;
+pub(crate) mod pack_resume;
 pub mod packs;
 mod pagination;
 pub mod playback;
+pub mod portability;
 pub(crate) mod remote_changes;
 pub mod storage;
 pub mod store;
 use crate::{commands::TelegramState, models::FileMetadata};
+#[cfg(desktop)]
+pub(crate) use account::read_session_identity;
 pub use account::{current_owner, resume, suspend, AccountGuard};
+pub(crate) use account::{database_epoch, operation_account, with_operation_account};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use account::{open_session, register_session, AuthenticationSession};
-pub(crate) use account::{operation_account, with_operation_account};
 use grammers_client::types::Peer;
 use serde::Deserialize;
 use store::{Collection, SavedSearch, Snapshot, Store};
