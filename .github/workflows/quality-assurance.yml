@@ -39,7 +39,9 @@ jobs:
           git show "$BASE:scripts/check-android-publication.cjs" > "$guard"
           # Bootstrap the owner-reviewed TD-025 path classification once.
           # A different proposed policy must never authorize its own additions.
-          if [[ "$BASE" == 4d2bc55ae43332f29db38e203d3fc89930a42420 ]]; then
+          # The fork adopts that same pinned classification once, when the
+          # upstream 4.6.0 merge lands on the fork's 4.2.1 main.
+          if [[ "$BASE" == 4d2bc55ae43332f29db38e203d3fc89930a42420 || "$BASE" == ce063d64df3e96caadc9191754449c4372b960f0 ]]; then
             git show "$TIP:dependency-policy/android-publication-review.json" > "$policy"
             echo "7b5c24282a5c825659420fc9aafac29cd0daff8b3831c07110cbd2252e7367f8  $policy" | sha256sum -c -
           else
