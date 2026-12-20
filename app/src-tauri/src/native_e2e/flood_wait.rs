@@ -47,13 +47,16 @@ pub(crate) async fn save_part(
     if matches!(part, 2 | 3) && !attempted.exists() {
         std::fs::write(attempted, b"refused").unwrap();
         // Both replies have left the sender before the first wait is known.
+        // Fork policy: sequential uploads never put part 3 in flight beside
+        // part 2, so the rendezvous is bounded instead of waiting forever.
+        let rendezvous = std::time::Duration::from_secs(2);
         let error_message = if part == 2 {
-            THIRD_IN_FLIGHT.notified().await;
+            let _ = tokio::time::timeout(rendezvous, THIRD_IN_FLIGHT.notified()).await;
             SHORT_REPLY.notify_one();
             "FLOOD_PREMIUM_WAIT_610"
         } else {
             THIRD_IN_FLIGHT.notify_one();
-            SHORT_REPLY.notified().await;
+            let _ = tokio::time::timeout(rendezvous, SHORT_REPLY.notified()).await;
             "FLOOD_PREMIUM_WAIT_950"
         };
         return Some(Err(rpc(error_message)));

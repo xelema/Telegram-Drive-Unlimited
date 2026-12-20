@@ -609,7 +609,7 @@ fn overlapping_destination_and_media_waits_keep_the_latest_deadline_after_clear(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rest_large_stream_drains_concurrent_replies_and_charges_one_user_retry() {
+async fn rest_large_stream_sends_one_part_at_a_time_and_charges_one_success() {
     let fixture = Fixture::new();
     fixture.write(".integration-home", b"");
     let mut app = Backend::start(&fixture.0);
@@ -653,8 +653,23 @@ async fn rest_large_stream_drains_concurrent_replies_and_charges_one_user_retry(
     assert_eq!(status, 503, "{}", response.text().await.unwrap());
     let state = app.ok(json!({"command":"dav_wait"}));
     assert_eq!(state["sent"], 0);
+    // Fork policy: only part 2 was in flight, so only its shorter wait is
+    // known. Upstream sends four parts at once and records part 3's wait too.
     let deadline = state["waits"]["upload"].as_i64().unwrap();
-    assert!(deadline >= now + 950_000, "{state}");
+    assert!(
+        deadline >= now + 610_000 && deadline < now + 950_000,
+        "{state}"
+    );
+    assert_eq!(app.ok(json!({"command":"bandwidth_read"}))["up_bytes"], 0);
+    app.ok(json!({"command":"dav_wait","now":deadline}));
+    let response = post().await.unwrap();
+    let status = response.status();
+    assert_eq!(status, 503, "{}", response.text().await.unwrap());
+    let state = app.ok(json!({"command":"dav_wait"}));
+    assert_eq!(state["sent"], 0);
+    // Part 3 reaches Telegram only after part 2 is stored.
+    let deadline = state["waits"]["upload"].as_i64().unwrap();
+    assert!(deadline >= now + 610_000 + 950_000, "{state}");
     assert_eq!(app.ok(json!({"command":"bandwidth_read"}))["up_bytes"], 0);
     app.ok(json!({"command":"dav_wait","now":deadline}));
     let response = post().await.unwrap();
