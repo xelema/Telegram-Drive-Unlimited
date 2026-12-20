@@ -6,26 +6,26 @@
 //!
 //! Small files keep the library's single-request form: it already sends their
 //! parts one after another and needs a checksum of the whole file.
-use crate::resumable_upload::{PartSink, TelegramSink, UploadedParts, PART_BYTES};
-use grammers_client::{types::media::Uploaded, Client};
+use crate::resumable_upload::{
+    PartSink, TelegramSink, UploadedParts, PART_BYTES, RESUMABLE_FROM_BYTES,
+};
+use grammers_client::types::media::Uploaded;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-/// Files larger than this use Telegram's multi-part form, as in the library.
-const BIG_FILE_BYTES: usize = 10 * 1024 * 1024;
-
-/// Drop-in replacement for `Client::upload_stream`: the same size and naming
-/// contract, with the parts of a large file sent one at a time.
+/// Drop-in replacement for upstream's `TelegramSink::upload_stream`: the same
+/// size and naming contract and the same flood-wait handling per part, with
+/// the parts of a large file sent one at a time instead of four.
 pub async fn upload_stream<R: AsyncRead + Unpin>(
-    client: &Client,
+    sink: &TelegramSink<'_>,
     stream: &mut R,
     size: usize,
     name: String,
 ) -> Result<Uploaded, std::io::Error> {
-    if size <= BIG_FILE_BYTES {
-        return client.upload_stream(stream, size, name).await;
+    if size as u64 <= RESUMABLE_FROM_BYTES {
+        return sink.client.upload_stream(stream, size, name).await;
     }
     let name = if name.is_empty() { "a".into() } else { name };
-    upload_parts(&TelegramSink(client.clone()), stream, size as u64, name)
+    upload_parts(sink, stream, size as u64, name)
         .await
         .map(UploadedParts::into_uploaded)
         .map_err(std::io::Error::other)

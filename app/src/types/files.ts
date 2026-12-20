@@ -66,6 +66,7 @@ export interface BandwidthStats {
   date: string;
   up_bytes: number;
   down_bytes: number;
+  reserved_bytes?: number;
   limit_bytes: number;
   period: 'weekly';
 }
