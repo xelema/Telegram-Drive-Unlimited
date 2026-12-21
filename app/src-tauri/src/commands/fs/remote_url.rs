@@ -220,7 +220,7 @@ pub async fn cmd_upload_from_url(
     folder_id: Option<i64>,
     transfer_id: String,
     protection_mode: Option<String>,
-    prompt_token: Option<u64>,
+    prompt_token: Option<crate::crypto::prompt::PromptToken>,
     protect_metadata: Option<bool>,
     video_upload_mode: Option<String>,
     video_filename_caption: Option<bool>,
@@ -235,9 +235,10 @@ pub async fn cmd_upload_from_url(
 ) -> Result<String, String> {
     crate::temp_artifacts::validate_transfer_id(&transfer_id)?;
     let account = capture_transfer_account(&app_handle, &transfer_id, owner_id.as_deref()).await?;
-    crate::workspace::with_operation_account(
+    let limiter = state.inner();
+    let result = crate::workspace::with_operation_account(
         &account,
-        cmd_upload_from_url_owned(
+        Box::pin(cmd_upload_from_url_owned(
             RemoteUpload {
                 url,
                 transfer_id,
@@ -245,7 +246,7 @@ pub async fn cmd_upload_from_url(
                     dedup_mode,
                     folder_id,
                     protection_mode,
-                    prompt_token,
+                    prompt_token: prompt_token.map(|token| token.0),
                     protect_metadata,
                     video_upload_mode,
                     video_filename_caption,
@@ -259,9 +260,16 @@ pub async fn cmd_upload_from_url(
                 crypto_state,
                 db_pool,
             },
-        ),
+        )),
     )
-    .await
+    .await;
+    limiter
+        .finish_operation(
+            &account,
+            crate::commands::flood::Operation::Upload(folder_id),
+            result,
+        )
+        .await
 }
 
 struct RemoteUpload {
@@ -626,8 +634,9 @@ async fn cmd_upload_from_url_owned(
         .clone()
         .ok_or("Client not connected")?;
     let ready = || {
-        state.wait_for_flood_cooldown(
+        state.wait_for_operation(
             &transfer_account,
+            crate::commands::flood::Operation::Upload(folder_id),
             &transfer_id,
             net_config.should_respect_flood_wait(),
         )
@@ -763,19 +772,25 @@ async fn cmd_upload_from_url_owned(
             account: transfer_account.clone(),
             direction: crate::traffic::Direction::Upload,
         },
-    );
+    )
+    .for_upload(state, folder_id);
     let upload_name = file_name.clone();
+    let upload_account = transfer_account.clone();
+    let upload_state = state.inner().clone();
     let mut upload_task = tokio::spawn(async move {
         let mut reader =
             crate::workspace::content_hash::DigestReader::new(reader).exclude_name(&upload_name);
-        crate::sequential_upload::upload_stream(
-            &client_clone,
-            &mut reader,
-            file_size as usize,
-            upload_name,
-        )
-        .await
-        .map(|file| (file, reader.finish(file_size)))
+        // Fork policy: a large file is sent one part at a time, see
+        // sequential_upload.rs.
+        let sink = crate::resumable_upload::TelegramSink {
+            client: &client_clone,
+            state: &upload_state,
+            account: &upload_account,
+            folder: folder_id,
+        };
+        crate::sequential_upload::upload_stream(&sink, &mut reader, file_size as usize, upload_name)
+            .await
+            .map(|file| (file, reader.finish(file_size)))
     });
 
     let (uploaded_file, digest) = {
@@ -836,6 +851,9 @@ async fn cmd_upload_from_url_owned(
                 &crate::desktop_video_upload::TelegramTransport {
                     client: &client,
                     peer: &peer,
+                    state,
+                    account: &transfer_account,
+                    folder: folder_id,
                 },
                 crate::desktop_video_upload::VideoUploadContext {
                     account: &transfer_account,
@@ -860,7 +878,7 @@ async fn cmd_upload_from_url_owned(
                 crate::file_inventory::changed(&transfer_account, folder_id, &[])?;
                 #[cfg(desktop)]
                 if video_metadata.is_none() {
-                    Box::pin(source.index(&peer, posted_id, digest)).await;
+                    Box::pin(source.index(&peer, posted_id, digest, state)).await;
                 }
                 #[cfg(not(desktop))]
                 crate::workspace::content_hash::index_publication(
@@ -876,7 +894,9 @@ async fn cmd_upload_from_url_owned(
             }
             Err(err) => {
                 #[cfg(desktop)]
-                if err == "Transfer cancelled"
+                if err == crate::commands::flood::DEFERRED
+                    || err.starts_with("PERSISTENCE_ERROR:")
+                    || err == "Transfer cancelled"
                     || err.starts_with("ACCOUNT_CHANGED")
                     || err.starts_with("[VIDEO_SOURCE_CHANGED]")
                 {
@@ -890,11 +910,12 @@ async fn cmd_upload_from_url_owned(
                     err
                 );
 
-                if let Some(secs) = crate::commands::flood::seconds(&err) {
+                if let Some(wait) = crate::commands::flood::Wait::parse(&err) {
                     wait_for_telegram_cooldown(
                         app_handle,
                         "Remote upload",
-                        secs,
+                        folder_id,
+                        wait,
                         &transfer_account,
                         &transfer_id,
                         attempt < max_retries,
