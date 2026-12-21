@@ -13,6 +13,9 @@ pub struct StartupHealth {
     streaming_port: u16,
     /// True when the preferred port was taken and another one was assigned.
     streaming_port_is_fallback: bool,
+    #[cfg(desktop)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    folder_ipc_required: bool,
 }
 
 /// Returns only after the core Rust-managed services required by the desktop UI
@@ -23,6 +26,7 @@ pub async fn cmd_get_startup_health(
     app: AppHandle,
     db_pool: State<'_, DbConnection>,
     stream_config: State<'_, StreamConfig>,
+    folder_ipc_ready: Option<bool>,
 ) -> Result<StartupHealth, String> {
     let database_ready = crate::db::with_connection(db_pool.inner().clone(), |connection| {
         let mut statement = connection
@@ -42,7 +46,11 @@ pub async fn cmd_get_startup_health(
         return Err("One or more local services did not initialize correctly".to_string());
     }
 
-    crate::startup_smoke::mark_ready(&app)?;
+    // Health is also polled by other clients. Only the WebView's follow-up
+    // after the folder commands can complete a disposable packaged launch.
+    if folder_ipc_ready == Some(true) {
+        crate::startup_smoke::mark_ready(&app)?;
+    }
 
     Ok(StartupHealth {
         database_ready,
@@ -50,5 +58,8 @@ pub async fn cmd_get_startup_health(
         streaming_runtime_ready,
         streaming_port: stream_config.port,
         streaming_port_is_fallback: stream_config.port != crate::STREAM_PORT,
+        #[cfg(desktop)]
+        folder_ipc_required: folder_ipc_ready != Some(true)
+            && crate::startup_smoke::needs_folder_probe(&app)?,
     })
 }
