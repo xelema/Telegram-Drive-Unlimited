@@ -158,8 +158,11 @@ async fn profile_switch_revokes_streams_and_swaps_every_owner_store() {
     for records in a["records"].as_object().unwrap().values() {
         assert_eq!(records.as_array().unwrap().len(), 1);
     }
+    // The server closes idle connections after about five seconds. Slow vault
+    // steps can take that long, so never reuse a connection it may be closing.
     let client = reqwest::Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
