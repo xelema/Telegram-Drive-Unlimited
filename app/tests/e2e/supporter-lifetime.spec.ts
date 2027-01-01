@@ -95,3 +95,42 @@ test('a free account can browse, accept the terms, resume the same checkout, and
   await expect(receipt).toHaveCount(0);
   expect(await nativeCalls(page, 'cmd_begin_supporter_checkout')).toHaveLength(0);
 });
+
+test('C1 an expired purchaser sees recovery without a sponsor or a new purchase prompt', async ({ page }) => {
+  await desktopFixture(page, { supporterState: 'expired' });
+  await page.goto('/');
+  await expect(page.getByText('Holiday folder photo.jpg', { exact: true })).toBeVisible();
+  await expect(page.getByRole('complementary', { name: /Sponsored advertisement/ })).toHaveCount(0);
+  await openSettings(page);
+  await page.getByRole('button', { name: /Lifetime (?:License|license purchased)/ }).click();
+  const section = page.locator('#desktop-supporter-section');
+  await expect(section).toContainText('do not pay again');
+  await expect(section.getByText('Already supported? Restore with a recovery code', { exact: true })).toBeVisible();
+  await expect(section.getByRole('button', { name: 'Get lifetime ad-free · $5', exact: true })).toHaveCount(0);
+  expect(await nativeCalls(page, 'cmd_begin_supporter_checkout')).toHaveLength(0);
+});
+
+for (const condition of ['saved receipt','pending checkout'] as const) {
+  test('license settings show no sponsor and offer no other purchase for a '+condition,async({page})=>{
+    await desktopFixture(page,{supporterState:'inactive',settings:{supporterPromptLastShownAt:Date.now()}});
+    await page.addInitScript(state=>{
+      const bridge=(window as any).__TAURI_INTERNALS__, invoke=bridge.invoke;
+      bridge.invoke=async(name:string,args:unknown)=>{
+        const answer=await invoke(name,args);
+        if(name==='cmd_get_supporter_status'||name==='cmd_refresh_supporter') {
+          return {...answer,recovery_code_saved:state==='saved receipt',checkout_pending:state==='pending checkout'};
+        }
+        return answer;
+      };
+    },condition);
+    await page.goto('/');
+    await expect(page.getByText('Holiday folder photo.jpg',{exact:true})).toBeVisible();
+    await expect(page.getByRole('complementary',{name:/Sponsored advertisement/})).toHaveCount(0);
+    await openSettings(page);
+    await page.getByRole('button',{name:/Lifetime (?:License|license purchased)/}).click();
+    const section=page.locator('#desktop-supporter-section');
+    await expect(section).toBeVisible();
+    await expect(section.getByRole('button',{name:/Get lifetime ad-free/})).toHaveCount(0);
+    expect(await nativeCalls(page,'cmd_begin_supporter_checkout')).toHaveLength(0);
+  });
+}
