@@ -96,8 +96,9 @@ function Wait-InstalledButton([string]$Pattern, [switch]$Gone, [DateTime]$Until 
   $count = $root.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons).Count
   throw "Control check timed out for $Pattern (buttons=$count, should disappear=$Gone)"
 }
-# A control can be listed while the layout is still moving, for example after the
-# updater banner closes. Click once, when its clickable point has settled.
+# A control can be listed while it has no clickable point. The historical updater
+# banner covers the theme toggle, and can arrive at any time. Close it when it is
+# in the way, then click once, when the clickable point has settled.
 function Invoke-InstalledClick([string]$Pattern, [DateTime]$Until = [DateTime]::UtcNow.AddSeconds(15)) {
   $previous = $null
   do {
@@ -110,6 +111,7 @@ function Invoke-InstalledClick([string]$Pattern, [DateTime]$Until = [DateTime]::
       } catch [Windows.Automation.NoClickablePointException], [Windows.Automation.ElementNotAvailableException] {
         $position = $null
       }
+      if ($null -eq $position) { $null = Close-HistoricalBanner $Until }
     }
     if ($null -ne $position -and $position -eq $previous) {
       [InstalledWindow]::Click($handle, [int]$point.X, [int]$point.Y)
