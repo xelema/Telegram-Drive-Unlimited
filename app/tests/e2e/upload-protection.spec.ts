@@ -67,7 +67,9 @@ test('an encrypted upload over 2 GB explains how to upload it unencrypted instea
     state.emit('transfer-upserted', { ...job });
   });
   const explanation = 'Encrypted files over 2 GB can\'t be split yet. Upload it again and choose "Store" instead of "Store & protect". If that choice doesn\'t appear, change "Default upload mode" in Preferences > Encryption.';
-  await expect(page.getByText(`Upload failed for Fixture upload.bin: ${explanation}`, { exact: true })).toBeVisible();
+  // Live notices never name a protected file.
+  await expect(page.getByText(`Upload failed for Protected: ${explanation}`, { exact: true })).toBeVisible();
+  await expect(page.getByText(/Upload failed for Fixture upload\.bin/)).toHaveCount(0);
   await expect(row.getByRole('alert')).toHaveText(explanation);
   await expect(page.getByText(/Split it before uploading/)).toHaveCount(0);
 });

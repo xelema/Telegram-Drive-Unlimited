@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][int]$ApplicationId,
-  [Parameter(Mandatory)][ValidateSet('first', 'upgrade', 'restart')][string]$Phase
+  [Parameter(Mandatory)][ValidateSet('first', 'upgrade', 'restart')][string]$Phase,
+  [switch]$Historical
 )
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or [IntPtr]::Size -ne 8) {
@@ -85,8 +86,7 @@ function Find-InstalledButton([string]$Pattern) {
     } catch [Windows.Automation.ElementNotAvailableException] { continue }
   }
 }
-function Wait-InstalledButton([string]$Pattern, [switch]$Gone) {
-  $until = [DateTime]::UtcNow.AddSeconds(15)
+function Wait-InstalledButton([string]$Pattern, [switch]$Gone, [DateTime]$Until = [DateTime]::UtcNow.AddSeconds(15)) {
   do {
     $item = Find-InstalledButton $Pattern
     if ($Gone -and $null -eq $item) { return }
@@ -96,9 +96,81 @@ function Wait-InstalledButton([string]$Pattern, [switch]$Gone) {
   $count = $root.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons).Count
   throw "Control check timed out for $Pattern (buttons=$count, should disappear=$Gone)"
 }
-function Invoke-InstalledClick($Button) {
-  $point = $Button.GetClickablePoint()
-  [InstalledWindow]::Click($handle, [int]$point.X, [int]$point.Y)
+# A control can be listed while it has no clickable point. The historical updater
+# banner covers the theme toggle, and can arrive at any time. Close it when it is
+# in the way, then click once, when the clickable point has settled.
+function Invoke-InstalledClick([string]$Pattern, [DateTime]$Until = [DateTime]::UtcNow.AddSeconds(15)) {
+  $previous = $null
+  do {
+    $position = $null
+    $button = Find-InstalledButton $Pattern
+    if ($null -ne $button) {
+      try {
+        $point = $button.GetClickablePoint()
+        $position = "$([int]$point.X),$([int]$point.Y)"
+      } catch [Windows.Automation.NoClickablePointException], [Windows.Automation.ElementNotAvailableException] {
+        $position = $null
+      }
+      if ($null -eq $position) { $null = Close-HistoricalBanner $Until }
+    }
+    if ($null -ne $position -and $position -eq $previous) {
+      [InstalledWindow]::Click($handle, [int]$point.X, [int]$point.Y)
+      return
+    }
+    $previous = $position
+    Start-Sleep -Milliseconds 150
+  } while ([DateTime]::UtcNow -lt $Until)
+  throw "No settled clickable point for $Pattern"
+}
+# Historical installers can discover a newer stable release during setup.
+# Dismiss only the verified banner. Never invoke the update action.
+function Close-HistoricalBanner([DateTime]$Until) {
+  $updateAction = '^Update & Restart$'
+  if (!$Historical) { return $false }
+  $action = Find-InstalledButton $updateAction
+  if ($null -eq $action) { return $false }
+
+  # The historic WebView has an icon-only button immediately after the action.
+  # Its title may surface as Name or HelpText. Never match the window's Close.
+  $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+  $dismiss = $null
+  do {
+    $adjacent = @()
+    try {
+      $bounds = $action.Current.BoundingRectangle
+      $next = $walker.GetNextSibling($action)
+      foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons)) {
+        $info = $item.Current
+        if (!$info.IsEnabled -or $info.IsOffscreen -or $info.ProcessId -ne $action.Current.ProcessId) { continue }
+        $rect = $info.BoundingRectangle
+        $gap = $rect.Left - $bounds.Right
+        if ($bounds.Height -le 0 -or $rect.Width -le 0 -or $rect.Width -gt $bounds.Height * 1.25) { continue }
+        if ($gap -lt 0 -or $gap -gt $bounds.Height -or $rect.Top -ge $bounds.Bottom -or $rect.Bottom -le $bounds.Top) { continue }
+        $named = $info.Name -eq 'Close' -or $info.HelpText -eq 'Close'
+        $sibling = $null -ne $next -and [Windows.Automation.Automation]::Compare($next, $item)
+        if ($named -or ($sibling -and !$info.Name -and !$info.HelpText)) { $adjacent += $item }
+      }
+      if ($adjacent.Count -eq 1) { $dismiss = $adjacent[0]; break }
+    } catch [Windows.Automation.ElementNotAvailableException] {
+      $action = Wait-InstalledButton $updateAction -Until $Until
+    }
+    Start-Sleep -Milliseconds 150
+  } while ([DateTime]::UtcNow -lt $Until)
+  if ($null -eq $dismiss) { throw "Updater dismissal was ambiguous (adjacent=$($adjacent.Count))." }
+  Write-Host '[windows-interaction] dismiss historical updater banner'
+  $dismiss.SetFocus()
+  Start-Sleep -Milliseconds 200
+  if (![Windows.Automation.Automation]::Compare($dismiss, [Windows.Automation.AutomationElement]::FocusedElement)) {
+    throw 'Updater close did not receive keyboard focus.'
+  }
+  [InstalledWindow]::Enter($handle)
+  Wait-InstalledButton $updateAction -Gone -Until $Until
+  foreach ($item in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons)) {
+    try {
+      if ([Windows.Automation.Automation]::Compare($item, $dismiss)) { throw 'Updater close is still present.' }
+    } catch [Windows.Automation.ElementNotAvailableException] { continue }
+  }
+  return $true
 }
 $theme = '^Switch to (Light|Dark) Mode$'
 $consent = '^No thanks$'
@@ -116,14 +188,32 @@ Write-Host '[windows-interaction] pointer movement and blank margin click'
 [InstalledWindow]::ClickMargin($handle)
 if ($Phase -eq 'first') {
   Write-Host '[windows-interaction] decline crash reporting'
-  Invoke-InstalledClick (Wait-InstalledButton $consent)
+  Invoke-InstalledClick $consent
   Wait-InstalledButton $consent -Gone
 }
 Write-Host '[windows-interaction] theme click'
 $toggle = Wait-InstalledButton $theme
+$themeDeadline = [DateTime]::UtcNow.AddSeconds(15)
+$dismissed = Close-HistoricalBanner $themeDeadline
+if ($dismissed) { $toggle = Wait-InstalledButton $theme -Until $themeDeadline }
+$original = '^' + [regex]::Escape($toggle.Current.Name) + '$'
 $opposite = if ($toggle.Current.Name -match 'Light') { '^Switch to Dark Mode$' } else { '^Switch to Light Mode$' }
-Invoke-InstalledClick $toggle
-$null = Wait-InstalledButton $opposite
+Invoke-InstalledClick $original -Until $themeDeadline
+# A banner can arrive between finding the toggle and sending the mouse input.
+# Recover once, only with the banner present and the original label unchanged.
+if ($Historical -and !$dismissed) {
+  while ([DateTime]::UtcNow -lt $themeDeadline) {
+    if (Find-InstalledButton $opposite) { break }
+    if ((Find-InstalledButton $original) -and (Close-HistoricalBanner $themeDeadline)) {
+      if (!(Find-InstalledButton $opposite)) {
+        Invoke-InstalledClick $original -Until $themeDeadline
+      }
+      break
+    }
+    Start-Sleep -Milliseconds 150
+  }
+}
+$null = Wait-InstalledButton $opposite -Until $themeDeadline
 Write-Host '[windows-interaction] keyboard and help'
 $help = Wait-InstalledButton '^How do I get my API credentials\?$'
 $help.SetFocus()
@@ -135,7 +225,7 @@ if (![Windows.Automation.AutomationElement]::FocusedElement.Current.Name.Equals(
 $close = '^Close help$'
 $null = Wait-InstalledButton $close
 Start-Sleep -Milliseconds 300
-Invoke-InstalledClick (Wait-InstalledButton $close)
+Invoke-InstalledClick $close
 Wait-InstalledButton $close -Gone
 $null = Wait-InstalledButton $opposite
 $app.Refresh()
